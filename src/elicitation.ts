@@ -166,7 +166,12 @@ const lodyElicitationMeta = (meta: Omit<LodyElicitationMeta, "version">) => ({
   lody: { elicitation: { version: 1 as const, ...meta } },
 });
 
-export function clientSupportsAnswerNotes(capabilities?: ClientCapabilities | null): boolean {
+export function clientSupportsAnswerNotes(
+  capabilities?:
+    | ClientCapabilities
+    | { elicitation?: { form?: unknown } | null; _meta?: Record<string, unknown> | null }
+    | null,
+): boolean {
   const lody = capabilities?._meta?.lody as
     { elicitation?: { version?: unknown; answerNotes?: unknown } } | undefined;
   return (
