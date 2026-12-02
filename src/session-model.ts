@@ -1,7 +1,17 @@
+import { RequestError } from "@agentclientprotocol/sdk/unstable";
+import { PROVIDER_ID } from "./providers.js";
 import type { SessionConfigOption } from "@agentclientprotocol/sdk/unstable";
-import type { ModelInfo, Query, Settings } from "@anthropic-ai/claude-agent-sdk";
+// matchDeniedModels is marked @alpha in the SDK; API may shift in a future release.
+import {
+  matchDeniedModels,
+  type ModelInfo,
+  type Query,
+  type Settings,
+} from "@anthropic-ai/claude-agent-sdk";
 import { AIR_RECOMMENDED_CONFIG_VALUE_CAPABILITY, withAirMeta } from "./air-extension.js";
 import { bedrockRegionPrefix } from "./gateway-models.js";
+import { modelReasoningEffortsMeta } from "./session-effort.js";
+import type { QuerySettings } from "./query-settings.js";
 
 export const MODEL_CONFIG_ID = "model";
 
@@ -84,39 +94,75 @@ function versionedModelDisplayName(model: ModelInfo): string {
   return `${withoutContext} ${version}${contextSuffix[0]}`;
 }
 
-function tokenizeModelPreference(model: string): { tokens: string[]; contextHint?: string } {
-  const lower = model.trim().toLowerCase();
-  const contextHint = lower.match(MODEL_CONTEXT_HINT_PATTERN)?.[1]?.toLowerCase();
-  const tokens = lower
-    .replace(MODEL_CONTEXT_HINT_PATTERN, " $1 ")
+function modelWords(value: string): string[] {
+  return value
+    .toLowerCase()
     .split(/[^a-z0-9]+/)
-    .filter(Boolean)
-    .map((token) => {
-      if (token === "opusplan") return "opus";
-      if (token === "best" || token === "default") return "";
-      return token;
-    })
-    .filter((token) => token && token !== "claude")
-    .filter((token) => /[a-z]/.test(token) || token.endsWith("m"));
-  return { tokens, contextHint };
+    .filter(Boolean);
 }
 
-function scoreModelMatch(model: ModelInfo, tokens: string[], contextHint?: string): number {
-  const haystack = `${model.value} ${model.displayName}`.toLowerCase();
-  let score = 0;
-  let nonHintMatched = false;
-  for (const token of tokens) {
-    if (!haystack.includes(token)) continue;
-    if (token !== contextHint) nonHintMatched = true;
-    score += token === contextHint ? 3 : 1;
+/** Whether `needle`'s words appear in `haystack`'s words, adjacent and in
+ *  order: "opus" in "claude-opus-4-5", but not "son" in "sonnet" or "a" in
+ *  "Default (recommended)". */
+function containsWords(haystack: string, needle: string): boolean {
+  const words = modelWords(haystack);
+  const wanted = modelWords(needle);
+  if (wanted.length === 0) return false;
+  for (let start = 0; start + wanted.length <= words.length; start++) {
+    if (wanted.every((word, offset) => words[start + offset] === word)) return true;
   }
-  return contextHint && !nonHintMatched ? 0 : score;
+  return false;
 }
 
+/** `id` without the gateway spellings that `normalizeModelId` keeps for
+ *  gateway listings: path segments before `claude-`
+ *  (`vertex_ai/`, `openrouter/anthropic/`, `publishers/anthropic/models/`)
+ *  and the Anthropic API's `-latest` suffix (`claude-3-5-haiku-latest`). */
+function withoutGatewaySpelling(id: string): string {
+  return id.replace(/^(?:[^/]+\/)+(?=claude-)/, "").replace(/-latest$/, "");
+}
+
+/** The words of `preference` that name a model: without what
+ *  `normalizeModelId` drops (provider prefixes, dates, `-v1:0`, `-fast`,
+ *  context hints), version numbers, "claude", and "best"/"default".
+ *  "us.anthropic.claude-sonnet-4-5-v1:0" gives ["sonnet"], "opusplan" gives
+ *  ["opus"]. */
+function modelPreferenceTokens(preference: string): string[] {
+  return modelWords(withoutGatewaySpelling(normalizeModelId(preference)))
+    .map((token) => (token === "opusplan" ? "opus" : token))
+    .filter((token) => /[a-z]/.test(token) && !["claude", "best", "default"].includes(token));
+}
+
+/** Whether every one of `tokens` is a word of `model`'s value or display name. */
+function modelCoversTokens(model: ModelInfo, tokens: string[]): boolean {
+  const words = new Set(modelWords(`${model.value} ${model.displayName}`));
+  return tokens.length > 0 && tokens.every((token) => words.has(token));
+}
+
+/**
+ * The entry of `models` that `preference` names, or null when it names none.
+ * `best` names the entry `opus` resolves to, unless an entry's value is `best`.
+ * In order: an entry whose value, display name or `resolvedModel` equals it
+ * (in either context-hint spelling); an entry whose value or display name
+ * contains its words ("opus" for "claude-opus-4-5"), or whose value it
+ * contains while every model word of the preference is the entry's
+ * ("sonnet" for "us.anthropic.claude-sonnet-5-v1:0"); then any entry with all
+ * of its model words, preferring one with the same context hint ("sonnet[1m]"
+ * for "claude-sonnet-5-1m"). The fuzzy tiers need a compatible version, and
+ * words match whole: "not-a-model", "son" and "foo-sonnet" name no entry.
+ * For a preference without a version, the fuzzy tiers take the entry of the
+ * newest version: "opus[1m]" gives "claude-opus-5-5", not "claude-opus-4-5".
+ */
 export function resolveModelPreference(models: ModelInfo[], preference: string): ModelInfo | null {
   const trimmed = preference.trim();
   if (!trimmed) return null;
   const lower = trimmed.toLowerCase();
+  // The CLI resolves `best` to its flagship: Opus, unless a server-side flag
+  // names another family that this adapter cannot read. The CLI ignores a
+  // `[1m]` hint on `best`. A listed entry named `best` still matches directly.
+  if (stripContextHints(lower) === "best" && !models.some((model) => model.value === trimmed)) {
+    return resolveModelPreference(models, "opus");
+  }
   const canonicalPreference = canonicalizeModelId(trimmed);
   const directMatch = models.find(
     (model) =>
@@ -134,28 +180,57 @@ export function resolveModelPreference(models: ModelInfo[], preference: string):
   if (resolvedMatch) return resolvedMatch;
 
   const preferenceHint = contextHintOf(trimmed);
-  const includesMatch = models.find((model) => {
-    if (!modelVersionsCompatible(trimmed, model)) return false;
-    if (contextHintOf(model.value) !== preferenceHint) return false;
-    const value = model.value.toLowerCase();
-    const display = model.displayName.toLowerCase();
-    return value.includes(lower) || display.includes(lower) || lower.includes(value);
-  });
+  const tokens = modelPreferenceTokens(trimmed);
+  // A preference without a version (`opus`, `opus[1m]`) runs its family's
+  // newest model in the CLI, so the fuzzy tiers pick the newest row, not the
+  // first: an allowlist lists `claude-opus-4-5-20251101` before `claude-opus-5-5`.
+  const pick =
+    extractModelFamilyVersion(trimmed) === null
+      ? newestModel
+      : (rows: ModelInfo[]): ModelInfo | undefined => rows[0];
+  const includesMatch = pick(
+    models.filter((model) => {
+      if (!modelVersionsCompatible(trimmed, model)) return false;
+      if (contextHintOf(model.value) !== preferenceHint) return false;
+      return (
+        containsWords(model.value, trimmed) ||
+        containsWords(model.displayName, trimmed) ||
+        (containsWords(trimmed, model.value) && modelCoversTokens(model, tokens))
+      );
+    }),
+  );
   if (includesMatch) return includesMatch;
 
-  const { tokens, contextHint } = tokenizeModelPreference(trimmed);
-  if (tokens.length === 0) return null;
-  let bestMatch: ModelInfo | null = null;
-  let bestScore = 0;
+  const candidates = models.filter(
+    (model) => modelVersionsCompatible(trimmed, model) && modelCoversTokens(model, tokens),
+  );
+  return (
+    pick(candidates.filter((model) => contextHintOf(model.value) === preferenceHint)) ??
+    pick(candidates) ??
+    null
+  );
+}
+
+/** The row of `models` that runs the newest family version, the first one of
+ *  equal versions. A row of an unknown version (`my-model`) ranks below each
+ *  row of a known one. */
+function newestModel(models: ModelInfo[]): ModelInfo | undefined {
+  let newest: ModelInfo | undefined;
+  let newestVersion: { major: number; minor: number } | null = null;
   for (const model of models) {
-    if (!modelVersionsCompatible(trimmed, model)) continue;
-    const score = scoreModelMatch(model, tokens, contextHint);
-    if (score > 0 && (!bestMatch || score > bestScore)) {
-      bestMatch = model;
-      bestScore = score;
+    const version = familyVersionOf(normalizeModelId(model.resolvedModel ?? model.value));
+    const newer =
+      newest === undefined ||
+      (version !== null &&
+        (newestVersion === null ||
+          version.major > newestVersion.major ||
+          (version.major === newestVersion.major && version.minor > newestVersion.minor)));
+    if (newer) {
+      newest = model;
+      newestVersion = version;
     }
   }
-  return bestMatch;
+  return newest;
 }
 
 export function matchResumedModel(models: ModelInfo[], liveModel: string): ModelInfo {
@@ -189,8 +264,17 @@ export function buildModelConfigOption(
   models: SessionModelState,
   modelInfos: ModelInfo[],
   useRecommendedValue: boolean,
+  /** The client is AIR: each entry names its model's effort levels (see
+   *  {@link modelReasoningEffortsMeta}). A client that is not AIR gets no AIR key. */
+  airClient = false,
 ): SessionConfigOption {
   const defaultInfo = modelInfos.find((model) => model.value === "default");
+  // The listed model that the `default` row runs, which names the row.
+  const defaultTarget = defaultInfo?.resolvedModel
+    ? modelInfos.find(
+        (info) => info.value !== "default" && info.resolvedModel === defaultInfo.resolvedModel,
+      )
+    : undefined;
   const selectableIds = new Set(models.availableModels.map((model) => model.modelId));
   const concreteInfos = modelInfos.filter(
     (model) => model.value !== "default" && selectableIds.has(model.value),
@@ -214,25 +298,25 @@ export function buildModelConfigOption(
     concreteRecommendation && models.currentModelId === "default"
       ? recommended.value
       : models.currentModelId;
-  const options: Array<{ value: string; name: string; description?: string }> = available.map(
-    (model) => {
-      if (model.modelId === "default" && defaultInfo?.resolvedModel) {
-        const named = modelInfos.find(
-          (info) => info.value !== "default" && info.resolvedModel === defaultInfo.resolvedModel,
-        );
-        return {
-          value: model.modelId,
-          name: model.name,
-          description: named?.displayName ?? defaultInfo.resolvedModel,
-        };
-      }
+  const options: Array<{
+    value: string;
+    name: string;
+    description?: string;
+    _meta?: Record<string, unknown>;
+  }> = available.map((model) => {
+    if (model.modelId === "default" && defaultInfo?.resolvedModel) {
       return {
         value: model.modelId,
         name: model.name,
-        description: model.description ?? undefined,
+        description: defaultTarget?.displayName ?? defaultInfo.resolvedModel,
       };
-    },
-  );
+    }
+    return {
+      value: model.modelId,
+      name: model.name,
+      description: model.description ?? undefined,
+    };
+  });
   // ACP requires `currentValue` to be one of `options`. A session can run a
   // model the picker does not list: resumed onto a model excluded by the
   // `availableModels` allowlist, or switched by a refusal fallback. List that
@@ -245,6 +329,18 @@ export function buildModelConfigOption(
       name: info?.displayName || currentValue,
       description: info?.description || undefined,
     });
+  }
+  if (airClient) {
+    // The `default` row runs the model it resolves to; without one, it
+    // names no efforts.
+    for (const option of options) {
+      const meta = modelReasoningEffortsMeta(
+        option.value === "default"
+          ? defaultTarget
+          : modelInfos.find((info) => info.value === option.value),
+      );
+      if (meta) option._meta = meta;
+    }
   }
 
   return {
@@ -344,8 +440,8 @@ export function aliasResumedModelRow(
 
 /** A model id without the spellings that name the same model: provider
  *  prefixes, dates, version suffixes, `:variant` suffixes, dotted versions,
- *  `-fast` and context hints. `deniedModels` and gateway listings both match on
- *  it. OpenRouter lists `anthropic/claude-opus-5.5:batch[1m]`, which normalizes
+ *  `-fast` and context hints. Gateway listings match on it. OpenRouter lists
+ *  `anthropic/claude-opus-5.5:batch[1m]`, which normalizes
  *  to `claude-opus-5-5`; `anthropic/openai/gpt-5` keeps its `openai/` prefix and
  *  matches no Claude id. */
 function normalizeModelId(value: string): string {
@@ -369,24 +465,56 @@ function normalizeModelId(value: string): string {
   );
 }
 
+/** A path that no model id starts with. Nothing enforces that no
+ *  `deniedModels` entry names it (see {@link deniedModelSpellings}). */
+const VERSION_SPELLING_PATH = "version-of/";
+
 /**
- * Whether managed `deniedModels` blocks a model id, following the CLI's rules
- * closely enough for the picker: a family alias blocks the whole family, and a
- * model id blocks that version in every spelling plus the later minor versions
- * it prefixes (`claude-opus-5` also blocks `claude-opus-5-5`). Entries share
- * `normalizeModelId`, so `claude-opus-4.5` or `anthropic/claude-opus-4.5` also
- * blocks `claude-opus-4-5`, which the CLI may still allow. The CLI stays the
- * enforcer; this only keeps the picker from offering a refused row.
+ * The spellings of `id` to ask the SDK's `matchDeniedModels` about. That
+ * function compares an id with the entries alone. The CLI blocks more
+ * (`setModel` against CLI 2.1.323):
+ * - a last path segment that an exact-name entry names: `my-model` blocks
+ *   `gateway/my-model`;
+ * - a version behind a `:variant` suffix or written with a dot:
+ *   `claude-opus-5-5` blocks `claude-opus-5-5:free` and
+ *   `anthropic/claude-opus-5.5`.
+ *
+ * An exact-name entry does not block a `:variant`: `my-model` leaves
+ * `my-model:free` allowed. So the version spelling goes behind a path, which
+ * the SDK ignores for a versioned id and which keeps the spelling from
+ * equalling an exact name.
  */
-export function isDeniedModel(modelId: string, deniedModels: readonly string[]): boolean {
-  const id = normalizeModelId(modelId);
-  if (!id) return false;
-  return deniedModels.some((entry) => {
-    const denied = normalizeModelId(entry);
-    if (!denied) return false;
-    if (MODEL_FAMILY_ALIASES.has(denied)) return id === denied || id.includes(`-${denied}`);
-    return id === denied || id.startsWith(`${denied}-`);
-  });
+function deniedModelSpellings(id: string): string[] {
+  const lastSegment = id.slice(id.lastIndexOf("/") + 1);
+  const version = lastSegment.replace(/:.*$/, "").replace(/(?<=\d)\.(?=\d)/g, "-");
+  return [id, lastSegment, `${VERSION_SPELLING_PATH}${version}`];
+}
+
+/**
+ * Which of `ids` a managed `deniedModels` list blocks, by the CLI's own entry
+ * rules: the SDK's `matchDeniedModels`, asked about each of the
+ * {@link deniedModelSpellings} of an id.
+ * - A family alias (`opus`) blocks the family.
+ * - A model id blocks that version in every spelling, and the later minor
+ *   versions when it names none (`claude-opus-5` also blocks `claude-opus-5-5`).
+ * - Any other entry (`claude-opus-4.5`, `my-model`) blocks only that name,
+ *   alone or as the last path segment (`gateway/my-model`).
+ * - `default`, `best` and `opusplan` block nothing.
+ *
+ * The CLI stays the enforcer; this only keeps the picker from offering a row
+ * that `setModel` would refuse.
+ */
+export async function deniedModelIds(
+  ids: readonly string[],
+  deniedModels: readonly string[],
+): Promise<Set<string>> {
+  if (ids.length === 0 || deniedModels.length === 0) return new Set();
+  const asked = ids.flatMap((id) => deniedModelSpellings(id).map((spelling) => ({ id, spelling })));
+  const { denied } = await matchDeniedModels(
+    asked.map(({ spelling }) => spelling),
+    deniedModels,
+  );
+  return new Set(asked.filter((_, index) => denied[index]).map(({ id }) => id));
 }
 
 /**
@@ -404,15 +532,16 @@ export function isDeniedModel(modelId: string, deniedModels: readonly string[]):
  * - `undefined` is handled by the caller (no allowlist applied).
  * - The Default option is unaffected by `availableModels` — it always remains
  *   available, even when the allowlist is `[]`.
- * - Managed `deniedModels` wins over the allowlist, so a denied entry is
- *   dropped even though the CLI would otherwise leave it unmatched.
+ * - Managed `deniedModels` wins over the allowlist: an entry is dropped when
+ *   the list blocks its name, its `modelOverrides` target, or the model of the
+ *   row it resolves to (see {@link deniedModelIds}).
  */
-export function applyAvailableModelsAllowlist(
+export async function applyAvailableModelsAllowlist(
   sdkModels: ModelInfo[],
   allowlist: string[],
   settingsModelOverrides?: Record<string, string>,
   deniedModels: readonly string[] = [],
-): ModelInfo[] {
+): Promise<ModelInfo[]> {
   // Default is always preserved per the docs. Synthesize one if the SDK
   // didn't surface it so downstream code (e.g. `getAvailableModels` picking
   // `models[0]` as a fallback) still has something to work with.
@@ -433,22 +562,21 @@ export function applyAvailableModelsAllowlist(
   // opaque provider IDs) often won't textually resemble anything in
   // `sdkModelsWithoutDefault`. Only the entry's surfaced `value` becomes the
   // override target, so it's what `setModel` ends up passing to the API.
-  for (const entry of allowlist) {
+  const entries = allowlist.flatMap((entry) => {
     const trimmed = entry.trim();
-    if (!trimmed || seen.has(trimmed)) continue;
-
-    const overridden = settingsModelOverrides?.[trimmed];
-    const effective = overridden ?? trimmed;
-    if (seen.has(effective)) continue;
-
+    if (!trimmed) return [];
+    const effective = settingsModelOverrides?.[trimmed] ?? trimmed;
     const sdkMatch = resolveModelPreference(sdkModelsWithoutDefault, trimmed);
-    if (
-      [trimmed, effective, sdkMatch?.resolvedModel].some(
-        (id) => id != null && isDeniedModel(id, deniedModels),
-      )
-    ) {
-      continue;
-    }
+    const ids = [trimmed, effective, ...(sdkMatch?.resolvedModel ? [sdkMatch.resolvedModel] : [])];
+    return [{ trimmed, effective, sdkMatch, ids }];
+  });
+  const denied = await deniedModelIds(
+    entries.flatMap(({ ids }) => ids),
+    deniedModels,
+  );
+  for (const { trimmed, effective, sdkMatch, ids } of entries) {
+    if (seen.has(trimmed) || seen.has(effective)) continue;
+    if (ids.some((id) => denied.has(id))) continue;
     if (sdkMatch) {
       result.push({ ...sdkMatch, value: effective });
     } else {
@@ -492,7 +620,9 @@ export function applyAvailableModelsAllowlist(
  *
  * When no row matches by its model (a `default` row kept only for lacking a
  * `resolvedModel` does not count), the gateway serves none of the SDK's
- * models, and nothing is left: the session offers no model.
+ * models. If every row has a nonempty `resolvedModel`, session setup fails
+ * with an error to choose a different provider. An empty catalog or any row
+ * without a resolved model leaves no model config option instead.
  */
 export function narrowToGatewayModels(
   models: ModelInfo[],
@@ -512,9 +642,71 @@ export function narrowToGatewayModels(
     if (model.value === "default") return true;
     return MODEL_FAMILY_ALIASES.has(id) && [...listed].some((entry) => entry.includes(`-${id}`));
   });
-  return narrowed.some((model) => listed.has(normalizeModelId(model.resolvedModel ?? model.value)))
-    ? narrowed
-    : [];
+  if (narrowed.some((model) => listed.has(normalizeModelId(model.resolvedModel ?? model.value)))) {
+    return narrowed;
+  }
+  if (models.length > 0 && models.every((model) => model.resolvedModel?.trim())) {
+    throw RequestError.internalError(
+      { providerId: PROVIDER_ID },
+      "The selected provider offers no compatible Claude models. Choose a different provider and try again.",
+    );
+  }
+  return [];
+}
+
+/**
+ * The capabilities of the session's current model, and the model infos that
+ * every later lookup reads.
+ *
+ * A resumed session can be running a model outside the `availableModels`
+ * allowlist (currentModelId is then the verbatim live id, see
+ * `matchResumedModel`); its capabilities are still known to the SDK's
+ * unfiltered list, so they are resolved from that before the model is treated
+ * as unknown — otherwise auto mode would be spuriously clamped and the
+ * Fast-mode/Effort options hidden for a model that supports them.
+ *
+ * The fallback-resolved capabilities are registered under the verbatim live
+ * id, so every modelInfos consumer (the effort option, later rebuilds) agrees
+ * with that gating. `buildModelConfigOption` lists this model as its own
+ * entry while it is current and drops it once the user switches to a listed
+ * model; it is never added to `availableModels`. The spread keeps every
+ * capability flag (current and future); the identity fields are overridden
+ * because the fuzzy-matched sibling's resolvedModel/displayName/description
+ * can describe a different context lane and would poison later resolvedModel
+ * matching (a model switch that the adapter did not make) and the lookup of
+ * the learned context window (`immediateContextWindow`) if they traveled under
+ * this id. `allowlistedModelInfo` is the allowlisted entry alone, the only one
+ * whose `resolvedModel` that lookup may use.
+ */
+export function withCurrentModelInfo(
+  allowedModels: ModelInfo[],
+  sdkModels: ModelInfo[],
+  currentModelId: string,
+): {
+  allowlistedModelInfo: ModelInfo | undefined;
+  currentModelInfo: ModelInfo | undefined;
+  modelInfos: ModelInfo[];
+} {
+  const allowlistedModelInfo = allowedModels.find((m) => m.value === currentModelId);
+  const fallbackModelInfo = allowlistedModelInfo
+    ? undefined
+    : (resolveModelPreference(sdkModels, currentModelId) ?? undefined);
+  return {
+    allowlistedModelInfo,
+    currentModelInfo: allowlistedModelInfo ?? fallbackModelInfo,
+    modelInfos: fallbackModelInfo
+      ? [
+          ...allowedModels,
+          {
+            ...fallbackModelInfo,
+            value: currentModelId,
+            displayName: currentModelId,
+            description: "",
+            resolvedModel: undefined,
+          },
+        ]
+      : allowedModels,
+  };
 }
 
 /** Whether a rejected `setModel` was vetoed by a user-configured
@@ -535,9 +727,11 @@ export async function getAvailableModels(
   isResumedSession: boolean,
   sessionId: string,
   resumedModelHint?: string,
+  narrowedByGateway = false,
+  /** Claude Code's `get_settings` answer for this query, read after `initialize`. */
+  cliSettings?: QuerySettings,
   exactModelIds = false,
   environmentModel = process.env.ANTHROPIC_MODEL,
-  narrowedByGateway = false,
 ): Promise<SessionModelState> {
   // A gateway that lists none of the SDK's models leaves none to offer
   // (`narrowToGatewayModels`). The session stays on the model the SDK runs,
@@ -549,7 +743,14 @@ export async function getAvailableModels(
     };
   }
 
-  const settings = settingsManager.getSettings();
+  // The `model` setting as the running CLI resolved it, which also counts the
+  // tiers that `settingsManager` does not read (the `settings` option of the
+  // query). Without the CLI's answer, the settings of this process.
+  const settings = cliSettings?.effective ?? settingsManager.getSettings();
+  const appliedModel =
+    typeof cliSettings?.applied?.model === "string" && cliSettings.applied.model.trim()
+      ? cliSettings.applied.model
+      : undefined;
   const resolve = (value: string) =>
     exactModelIds
       ? (models.find((model) => model.value === value) ?? null)
@@ -597,7 +798,7 @@ export async function getAvailableModels(
   }
 
   // Skip the setModel round-trip when we can prove the SDK has already landed
-  // on the same model. Two cases qualify:
+  // on the same model. Three cases qualify:
   //  (a) No override applied — currentModel is the SDK's own default (or, on
   //      resume, the live model read back from the SDK above); nothing to sync.
   //  (b) The resolver returned the user's input verbatim AND that value exists
@@ -607,6 +808,8 @@ export async function getAvailableModels(
   //      This only holds for fresh sessions: a resumed session lands on the
   //      transcript's model regardless of env/settings, so the override must
   //      be re-asserted to keep the reported model truthful.
+  //  (c) The CLI reports that it runs the model that `currentModel` resolves
+  //      to (`cliRunsSelectedModel` below), on a fresh or a resumed session.
   // Anything else (fuzzy match, allowlist-synthesized value, alias) gets a
   // setModel call so we don't drift from the user's intended pin.
   // Case (a) does not hold when `narrowToGatewayModels` left the SDK on a
@@ -635,7 +838,20 @@ export async function getAvailableModels(
   // When the switch fails, the SDK stays on the model it ran before it.
   const modelBeforeSwitch = (): ModelInfo =>
     switchToListed && sdkDefault !== undefined ? sdkDefault : models[0];
+  // `applied.model` is the model that the CLI runs: `claude-sonnet-5-5` for a
+  // `claude-sonnet-5-5[1m]` pin (it drops the hint of a model whose only
+  // window is 1M), `claude-sonnet-4-6[1m]` for the 1M lane of a model that
+  // also has a 200k one. The ids are compared with their hints, so a session
+  // on the 200k lane still gets a `[1m]` row set. On a resumed session the
+  // CLI has restored the transcript's model before it answers `get_settings`
+  // (seen on 2.1.333); nothing here enforces that order.
+  const cliRunsSelectedModel =
+    appliedModel !== undefined &&
+    sdkSawSameValue &&
+    canonicalizeModelId(currentModel.resolvedModel ?? currentModel.value) ===
+      canonicalizeModelId(appliedModel);
   const skipSetModel =
+    cliRunsSelectedModel ||
     (resolvedFromInput === undefined && !switchToListed) ||
     (!isResumedSession && currentModel.value === resolvedFromInput && sdkSawSameValue);
   if (!skipSetModel) {

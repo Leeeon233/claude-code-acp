@@ -1,471 +1,363 @@
 import { LODY_EXTENSION_METHODS } from "acp-extension-core";
+import {
+  LODY_SESSION_ARCHIVE_CAPABILITY,
+  setLodySessionArchived,
+} from "../session-index/lody-archive.js";
 import { parseSessionIdRequest } from "../session-index/service.js";
 /**
- * The experimental draft ACP v2 surface of the adapter.
+ * The ACP v2 core: serves ACP v2 straight from Claude Code, without
+ * `ClaudeAcpAgent`.
  *
- * `ClaudeAcpAgent` speaks ACP v1 types. This surface translates each v2
- * request into the v1 request that the agent serves, and each v1 message that
- * the agent sends into its v2 form, so v1 and v2 share one implementation.
- * Where the versions differ, it maps the agent's own types instead: a prompt
- * is served through the agent's turn events (see `prompt.ts`).
+ * The adapter's ACP v2 implementation. Unlike the v1 core, it holds no turn
+ * open and matches no echoes: each session mirrors its Claude Code query (see
+ * `session.ts`). It shares the protocol-neutral pieces with v1: the SDK
+ * message mapping, tool call rendering, permission options, and the mode
+ * catalog. It serves a JetBrains AIR client the AIR extensions that v2 does
+ * not cover (see `air.ts`).
  */
-import type {
-  CompleteElicitationNotification,
-  CreateElicitationRequest,
-  CreateElicitationResponse,
-  McpServer,
-  RequestPermissionResponse,
+import { randomUUID } from "node:crypto";
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
+import {
+  RequestError,
+  type CompleteElicitationNotification,
+  type CreateElicitationRequest,
+  type CreateElicitationResponse,
+  type McpServer,
 } from "@agentclientprotocol/sdk/unstable";
 import * as v2 from "@agentclientprotocol/sdk/experimental/v2/unstable";
-import { ClaudeAcpAgent, type AcpClient, type Logger } from "../acp-agent.js";
-import type { AcpSessionNotification } from "../acp-subagents.js";
-import type { AcpPermissionRequest } from "../permissions/presentation.js";
-import { stateUpdate, V2Background } from "./background.js";
-import { v1InitializeRequest, v2InitializeResponse } from "./initialize.js";
-import { v1PermissionResponse, v2PermissionRequest } from "./permission.js";
-import { v2Foreground, v2Prompt } from "./prompt.js";
 import {
+  deleteSession,
+  getSessionMessages,
+  listSessions,
+  query,
+  type Options,
+  type Query,
+  type SDKUserMessage,
+  type SessionMessage,
+} from "@anthropic-ai/claude-agent-sdk";
+import packageJson from "../../package.json" with { type: "json" };
+import { sessionAdapterOptions } from "../adapter-command.js";
+import { messageIdForGrouping } from "../sdk-to-acp.js";
+import type { Logger } from "../logger.js";
+import { customAgents } from "../session-config-options.js";
+import { startsWithRemoteControl } from "../remote-control.js";
+import { AnnouncedChildren, restrictedChild } from "../acp-subagents.js";
+import { claudeCliPath, cliDelivery } from "../claude-cli.js";
+import { clientSystemPrompt, sessionSystemPrompt } from "../client-system-prompt.js";
+import type { ElicitationSupport } from "../elicitation.js";
+import { forkSession, getLodyForkTurnId } from "../fork-session.js";
+import { supportsMcpOAuth } from "../mcp-oauth.js";
+import {
+  McpOverAcp,
+  mcpServerNames,
+  refusedMcpServers,
+  type SdkMcpServers,
+  sdkMcpServers,
+  startAroundRefusedMcpServers,
+} from "../mcp-servers.js";
+import { ALLOW_BYPASS, autoModeDisabled } from "../permissions/modes.js";
+import { followQueryPolicy } from "../query-settings.js";
+import {
+  clientTakesPromptSuggestions,
+  promptSuggestionOptions,
+  type PromptSuggestionForms,
+} from "../prompt-suggestions.js";
+import { applyProviderRoute } from "../providers.js";
+import {
+  readHistoryAcrossCompactions,
+  readResumedTail,
+  resumedModelFromTranscript,
+} from "../resumed-session.js";
+import { mergeEffortSettings } from "../session-effort.js";
+import { configuredSettings, resolveThinkingConfig } from "../session-env.js";
+import { resolveInitialPermissionMode, startModeUnderPolicy } from "../session-mode.js";
+import { SESSION_READ_CAPABILITY, SESSION_READ_METHOD, SessionReads } from "../session-read.js";
+import { cutAtRewindPoint, prepareRewoundResume } from "../session-rewind.js";
+import { sanitizeTitle } from "../session-titles.js";
+import { renameSession } from "../session-index/rename.js";
+import {
+  parseRenameSessionRequest,
+  transcriptWriter,
+  type SessionIndexService,
+} from "../session-index/service.js";
+import { SettingsManager } from "../settings.js";
+import { STARTUP_FAILURE_RESULTS_ENV, startupFailureError } from "../startup-failure.js";
+import { createPostToolUseHook } from "../tools.js";
+import { Pushable } from "../utils.js";
+import { V2_SESSION_CAPABILITIES } from "./initialize.js";
+import {
+  initialConfigRequests,
   v1ForkSessionRequest,
   v1NewSessionRequest,
-  v1RestoreSessionRequest,
-  v1SetSessionConfigOptionRequest,
-  v2AvailableCommands,
-  v2ConfigOptions,
-  v2NewSessionResponse,
-  v2ResumeSessionResponse,
-} from "./session.js";
-import { v2ChildStateUpdate, v2SessionUpdate } from "./session-update.js";
-import { V2Terminals } from "./terminal.js";
-import { V2ToolCallMeta } from "./tool-call-meta.js";
-import { v2RestartedToolCall } from "./tool-call.js";
+} from "./session-requests.js";
+import { SessionCommands } from "./commands.js";
+import { V2UpdateTranslator } from "./update-translator.js";
+import { airInitializeMeta, airSupport, NO_AIR, type AirSupport } from "./air.js";
+import { V2Auth } from "./auth.js";
+import { subagentHooks } from "./child-config.js";
+import { modelSwitchHook, SessionConfig } from "./config.js";
+import { v2ElicitationRequest } from "./elicitation.js";
+import { fileChangePreviewHook } from "./file-preview.js";
+import { canUseTool, denyingStoppedWork } from "./permissions.js";
+import { PromptKeys } from "./prompt-keys.js";
+import { ReplayHolds } from "./replay-hold.js";
+import { reportHooks } from "./reports.js";
+import { savedSessionStatus } from "../session-status.js";
+import { SessionRestarts, type SetupParams } from "./restarts.js";
+import { renderSessionRead } from "./session-read.js";
+import { V2Session, type SessionConnection } from "./session.js";
+import {
+  afterSetupResponse,
+  clientOptions,
+  replayEndUpdate,
+  sessionModels,
+  withClientHooks,
+} from "./setup.js";
+import { replaySessionHistory, type SubagentReplay } from "./subagent-replay.js";
+import { SubscriptionGuard } from "./subscription-guard.js";
 
-/**
- * The ACP v2 surface, for one connection.
- *
- * As in `v1AgentApp`, the agent of the connection is created when the
- * connection opens, before the connection processes any inbound message.
- * `onAgent` receives it for the owner of the process (shutdown).
- *
- * The provider methods pass through: their types are the same in v1 and v2.
- */
+/** The sessions per `session/list` page. */
+const SESSION_LIST_PAGE_SIZE = 1000;
+
+/** What the owner of the process holds of the agent: its shutdown. */
+export interface AgentHandle {
+  dispose(): Promise<void>;
+}
+
+/** The ACP v2 surface, for one connection. */
 export function v2AgentApp(
   logger: Logger | undefined,
-  onAgent: (agent: ClaudeAcpAgent) => void,
+  onAgent: (agent: AgentHandle) => void,
 ): v2.AgentApp {
-  let agent!: ClaudeAcpAgent;
-  let client!: V2ClientConnection;
-  return v2
-    .agent({ name: "claude-code-acp" })
-    .onConnect((connection) => {
-      client = new V2ClientConnection(connection.client, logger ?? console);
-      agent = new ClaudeAcpAgent(client, logger, {
-        v2: true,
-        foreground: (sessionId) =>
-          v2Foreground((update) => {
-            void client.send({ sessionId, update });
-          }),
-        background: {
-          changed: (report) => {
-            for (const notification of client.background.changed(report)) {
-              void client.send(notification);
-            }
-          },
-          forget: (sessionId) => client.background.forget(sessionId),
-        },
-      });
-      onAgent(agent);
-    })
-    .onRequest(v2.methods.agent.initialize, async ({ params }) =>
-      v2InitializeResponse(await agent.initialize(v1InitializeRequest(params))),
-    )
-    .onRequest(v2.methods.agent.auth.login, ({ params }) => agent.authenticate(params))
-    .onRequest(v2.methods.agent.auth.logout, ({ params }) => agent.logout(params))
-    .onRequest(v2.methods.agent.providers.list, ({ params }) =>
-      agent.unstable_listProviders(params),
-    )
-    .onRequest(v2.methods.agent.providers.set, ({ params }) => agent.unstable_setProvider(params))
-    .onRequest(v2.methods.agent.providers.disable, ({ params }) =>
-      agent.unstable_disableProvider(params),
-    )
-    .onRequest(v2.methods.agent.session.new, async ({ params }) => {
-      const request = v1NewSessionRequest(params);
-      const response = await agent.newSession(request);
-      const commands = await setupCommands(agent, response.sessionId, logger);
-      afterSetupResponse(agent, response.sessionId, request.mcpServers, commands, logger);
-      return { ...v2NewSessionResponse(response), ...commands };
-    })
-    .onRequest(
-      LODY_EXTENSION_METHODS.sessionArchive,
-      { parse: parseSessionIdRequest },
-      ({ params }) => agent.setLodySessionArchived(params.sessionId, true),
-    )
-    .onRequest(
-      LODY_EXTENSION_METHODS.sessionUnarchive,
-      { parse: parseSessionIdRequest },
-      ({ params }) => agent.setLodySessionArchived(params.sessionId, false),
-    )
-    .onRequest(v2.methods.agent.session.list, ({ params }) => agent.listSessions(params))
-    .onRequest(v2.methods.agent.session.resume, async ({ params }) => {
-      const restore = v1RestoreSessionRequest(params);
-      const response =
-        restore.method === "resume"
-          ? await agent.resumeSession(restore.request)
-          : await client.replaying(params.sessionId, () => agent.loadSession(restore.request));
-      // v2 asks for the current title and `updatedAt` after the replay and
-      // before the response, also without a replay, as the client may hold
-      // none or stale ones.
-      await agent.publishCurrentSessionInfo(params.sessionId);
-      // v2 requires a snapshot of the foreground state after the replay and
-      // before the response, also without a replay: a resumed live session can
-      // be running a turn, or waiting on a permission request. The current
-      // state of each subagent, terminal and tool call it lists comes first,
-      // as v2 requires. The subagents' go again after the response (see below).
-      await agent.publishLiveSubagents(
-        params.sessionId,
-        client.background.listedSubagents(params.sessionId),
-      );
-      await agent.publishBackgroundToolCalls(
-        params.sessionId,
-        client.background.listedToolCalls(params.sessionId),
-      );
-      for (const notification of client.background.currentItems(params.sessionId)) {
-        void client.send(notification);
-      }
-      void client.send({
-        sessionId: params.sessionId,
-        update: stateUpdate(agent.foregroundState(params.sessionId)),
-      });
-      const commands = await setupCommands(agent, params.sessionId, logger);
-      // The response ends a replay. The subagents RFD treats the replayed
-      // subagent states before it as history, so their current states follow it.
-      afterSetupResponse(
-        agent,
-        params.sessionId,
-        restore.request.mcpServers ?? [],
-        commands,
-        logger,
-        () => void agent.publishCurrentSubagentStates(params.sessionId),
-      );
-      return { ...v2ResumeSessionResponse(response), ...commands };
-    })
-    .onRequest(v2.methods.agent.session.fork, ({ params }) =>
-      agent.forking(params.sessionId, async () => {
-        // The agent starts the forked session, so the client can prompt it.
-        const request = v1ForkSessionRequest(params);
-        const response = await agent.unstable_forkSession(request);
-        const commands = await setupCommands(agent, response.sessionId, logger);
-        afterSetupResponse(agent, response.sessionId, request.mcpServers ?? [], commands, logger);
-        return {
-          sessionId: response.sessionId,
-          ...v2ResumeSessionResponse(response),
-          ...commands,
-        };
-      }),
-    )
-    .onRequest(v2.methods.agent.session.close, async ({ params }) => {
-      const response = await agent.closeSession(params);
-      client.terminals.forget(params.sessionId);
-      client.toolCallMeta.forget(params.sessionId);
-      return response;
-    })
-    .onRequest(v2.methods.agent.session.delete, ({ params }) => agent.deleteSession(params))
-    .onRequest(v2.methods.agent.session.setConfigOption, async ({ params }) => {
-      const { configOptions, ...response } = await agent.setSessionConfigOption(
-        v1SetSessionConfigOptionRequest(params),
-      );
-      // v2 asks for a `config_option_update` on every config change, also one
-      // that a client requested, so other attached clients see it. It goes
-      // before the response, as v2 asks of this duplicate. The agent sends v1
-      // clients none: they read the change from the response only.
-      const options = v2ConfigOptions(configOptions);
-      void client.send({
-        sessionId: params.sessionId,
-        update: { sessionUpdate: "config_option_update", configOptions: options },
-      });
-      return { ...response, configOptions: options };
-    })
-    .onRequest(v2.methods.agent.session.prompt, ({ params }) =>
-      v2Prompt(agent, params, (update) => {
-        void client.send({ sessionId: params.sessionId, update });
-      }),
-    )
-    .onRequest(v2.methods.agent.terminal.cancel, async ({ params }) => {
-      await agent.cancelBackgroundTerminal(params);
-      return {};
-    })
-    .onRequest(v2.methods.agent.toolCall.cancel, async ({ params }) => {
-      await agent.cancelBackgroundToolCall(params);
-      return {};
-    })
-    .onNotification(v2.methods.agent.session.cancel, ({ params }) => agent.cancel(params));
+  let agent!: V2Agent;
+  const mcp = new McpOverAcp();
+  return (
+    v2
+      .agent({ name: "claude-code-acp" })
+      .onConnect((connection) => {
+        agent = new V2Agent(connection.client, logger ?? console, mcp);
+        onAgent(agent);
+      })
+      .onNotification(v2.methods.agent.mcp.message, mcp.handleNotification)
+      .onRequest(v2.methods.agent.initialize, ({ params }) => agent.initialize(params))
+      .onRequest(v2.methods.agent.auth.login, ({ params }) => agent.auth.login(params))
+      .onRequest(v2.methods.agent.auth.logout, () => agent.auth.logout())
+      .onRequest(v2.methods.agent.auth.status, () => agent.auth.authStatus())
+      .onRequest(v2.methods.agent.providers.list, () => agent.auth.listProviders())
+      .onRequest(v2.methods.agent.providers.set, ({ params }) => agent.auth.setProvider(params))
+      .onRequest(v2.methods.agent.providers.disable, ({ params }) =>
+        agent.auth.disableProvider(params),
+      )
+      .onRequest(v2.methods.agent.session.new, ({ params }) => agent.newSession(params))
+      .onRequest(LODY_EXTENSION_METHODS.sessionArchive, parseSessionIdRequest, ({ params }) =>
+        agent.setLodySessionArchived(params.sessionId, true),
+      )
+      .onRequest(LODY_EXTENSION_METHODS.sessionUnarchive, parseSessionIdRequest, ({ params }) =>
+        agent.setLodySessionArchived(params.sessionId, false),
+      )
+      .onRequest(v2.methods.agent.session.resume, ({ params }) => agent.resumeSession(params))
+      .onRequest(
+        SESSION_READ_METHOD,
+        (params) => params,
+        ({ params, signal }) => agent.readSession(params, signal),
+      )
+      .onRequest(v2.methods.agent.session.fork, ({ params }) => agent.forkSession(params))
+      .onRequest(v2.methods.agent.session.list, ({ params }) => agent.listSessions(params))
+      .onRequest(v2.methods.agent.session.close, ({ params }) => agent.closeSession(params))
+      .onRequest(v2.methods.agent.session.status, ({ params }) => agent.sessionStatus(params))
+      .onRequest(v2.methods.agent.session.options, ({ params }) => agent.sessionOptions(params))
+      .onRequest(v2.methods.agent.session.delete, ({ params }) => agent.deleteSession(params))
+      .onRequest(v2.methods.agent.session.setTitle, ({ params }) => agent.setTitle(params))
+      .onRequest(v2.methods.agent.session.setConfigOption, ({ params }) =>
+        agent.setConfigOption(params),
+      )
+      .onRequest(v2.methods.agent.session.prompt, ({ params, signal }) =>
+        agent.prompt(params, signal),
+      )
+      .onRequest(v2.methods.agent.terminal.cancel, ({ params }) =>
+        agent.cancelItem(params.sessionId, { terminalId: params.terminalId }),
+      )
+      .onRequest(v2.methods.agent.toolCall.cancel, ({ params }) =>
+        agent.cancelItem(params.sessionId, { toolCallId: params.toolCallId }),
+      )
+      // `session/cancel` of a session that is not active is ignored. A
+      // subagent's session advertises `cancel`: it stops the subagent's run.
+      .onNotification(v2.methods.agent.session.cancel, ({ params }) =>
+        agent.cancel(params.sessionId),
+      )
+  );
 }
 
-/**
- * The `availableCommands` of a setup response, which v2 requires when the
- * session has commands. The agent sends a v1 client the same list as an
- * `available_commands_update` after the response, and a v2 client none
- * (`ClaudeAcpAgent.afterSetupResponse`). Later changes still arrive as
- * updates. An empty list is left out, as the draft asks. A failure to read
- * the commands does not fail the setup: the result is `undefined`, and
- * {@link afterSetupResponse} sends the commands in an update instead.
- */
-async function setupCommands(
-  agent: ClaudeAcpAgent,
-  sessionId: string,
-  logger: Logger | undefined,
-): Promise<{ availableCommands?: v2.AvailableCommand[] } | undefined> {
-  try {
-    const commands = await agent.availableCommands(sessionId);
-    return commands.length > 0 ? { availableCommands: v2AvailableCommands(commands) } : {};
-  } catch (error) {
-    (logger ?? console).error(`Session ${sessionId}: failed to read the session's commands`, error);
-    return undefined;
-  }
-}
-
-/**
- * The work that follows a v2 setup response, run once the response is sent
- * (`ClaudeAcpAgent.afterSetupResponse` does it on v1):
- *
- * - When `commands` is `undefined` (reading them for the response failed),
- *   an `available_commands_update` with the commands, read again.
- * - `then`, such as sending the current states of replayed subagents.
- * - OAuth for the MCP servers that need it. Its URL elicitation must not
- *   reach the client before the response, which v2 asks against.
- */
-function afterSetupResponse(
-  agent: ClaudeAcpAgent,
-  sessionId: string,
-  mcpServers: McpServer[],
-  commands: { availableCommands?: v2.AvailableCommand[] } | undefined,
-  logger: Logger | undefined,
-  then?: () => void,
-): void {
-  setTimeout(() => {
-    if (!commands) {
-      agent.sendAvailableCommandsUpdate(sessionId).catch((error) => {
-        (logger ?? console).error(
-          `Session ${sessionId}: failed to send the session's commands`,
-          error,
-        );
-      });
-    }
-    then?.();
-    agent.authenticateMcpServers(sessionId, mcpServers);
-  }, 0);
-}
-
-/**
- * The {@link AcpClient} of an ACP v2 connection: it sends the v1 messages of
- * the agent as v2 messages.
- */
-class V2ClientConnection implements AcpClient {
+class V2Agent implements AgentHandle, SessionConnection {
+  readonly sessions = new Map<string, V2Session>();
   /**
-   * The sessions whose history replays, each with the messages that the
-   * replay has cleared so far. A subagent that a replay announces replays
-   * with it.
+   * The sessions whose query ended without `session/close`, with what to tell
+   * the client. v2 keeps a session active until it is closed or the
+   * connection ends, so its requests fail with what happened, not -32002,
+   * until a resume starts it again.
    */
-  private readonly replays = new Map<string, Set<string>>();
-
-  /** The session whose replay announced each replaying subagent. */
-  private readonly replayRoots = new Map<string, string>();
-
+  private readonly stopped = new Map<string, string | RequestError>();
   /**
-   * The last work state that a replay reported for each subagent, as the
-   * `state_update` of the child's own stream. It goes out once the replay
-   * ends: v2 forbids replaying a child's past `running` and `idle` as current
-   * activity.
+   * The query starts that run, by session id, until each settles (see
+   * {@link startSession}). A resume, close or dispose of a session waits for
+   * its start, so a second start never replaces a running query.
    */
-  private readonly replayedChildStates = new Map<string, v2.UpdateSessionNotification>();
-
-  /** The display terminals of the commands that the agent runs. */
-  readonly terminals = new V2Terminals();
-
-  /** The `_meta` that the client stores for each tool call. */
-  readonly toolCallMeta = new V2ToolCallMeta();
-
-  /** The `background` list of each session's `state_update`s. */
-  readonly background = new V2Background(this.terminals);
+  private readonly starting = new Map<string, Promise<V2Session>>();
+  /**
+   * The `session/resume` handlers that run, by session id. A close waits for
+   * them, so a resume's replay, snapshot and response go out before the close
+   * response, and nothing of the session after it.
+   */
+  private readonly resuming = new Map<string, Set<Promise<unknown>>>();
+  private readonly sessionReads = new SessionReads();
+  /** What the resumes that replay hold back until their `replay_complete` (see `replay-hold.ts`). */
+  private readonly replays = new ReplayHolds();
+  /**
+   * The `idempotencyKey`s of each session's prompts, from the session's
+   * start to `session/close` or the end of the connection (see
+   * `prompt-keys.ts`). A restart of the session's query, and a resume of a
+   * session whose query ended, keep the record.
+   */
+  private readonly promptKeys = new Map<string, PromptKeys>();
+  /**
+   * The subagent sessions that the sessions announced, from each one's
+   * `subagent_update` to the `session/close` of its root or the end of the
+   * connection (see `AnnouncedChildren`).
+   */
+  private readonly children = new AnnouncedChildren();
+  readonly translator = new V2UpdateTranslator();
+  readonly auth: V2Auth;
+  /** The `--hide-claude-auth` subscription guard (see `subscription-guard.ts`). */
+  private readonly guard: SubscriptionGuard;
+  /** The restarts of the sessions' queries, for a new route or account (see `restarts.ts`). */
+  private readonly restarts: SessionRestarts;
+  /** The transcript writes of `session/set_title`, made at its first call (see `transcriptWriter`). */
+  private transcripts: SessionIndexService | undefined;
+  /** What the client declared in `initialize`. */
+  private clientCapabilities: v2.ClientCapabilities | null | undefined;
+  /** The elicitation modes that the client advertised in `initialize`. */
+  elicitation: ElicitationSupport = { form: false, url: false };
+  /** The AIR extensions that the client takes (see `air.ts`). */
+  air: AirSupport = NO_AIR;
+  /** The forms of the predicted follow-up prompt that the client takes, read at `initialize`. */
+  promptSuggestions: PromptSuggestionForms = { meta: false, update: false };
 
   constructor(
     private readonly ctx: v2.AgentContext,
-    private readonly logger: Logger,
-  ) {}
-
-  /**
-   * Runs `restore`, which replays the history of `sessionId`.
-   *
-   * The agent replays messages as chunks. A v2 client may still hold a
-   * replayed message, and chunks append, so before the first replayed chunk of
-   * each message the client gets the message with no content, which clears it,
-   * as v2 requires of a message replayed as chunks.
-   *
-   * Each replayed subagent gets one `state_update` on its own stream, with its
-   * last state, after the replay.
-   */
-  async replaying<T>(sessionId: string, restore: () => Promise<T>): Promise<T> {
-    this.replays.set(sessionId, new Set());
-    const children = () =>
-      [...this.replayRoots].filter(([, root]) => root === sessionId).map(([child]) => child);
-    try {
-      const result = await restore();
-      for (const child of children()) {
-        const state = this.replayedChildStates.get(child);
-        if (state) void this.send(state);
-      }
-      return result;
-    } finally {
-      this.replays.delete(sessionId);
-      for (const child of children()) {
-        this.replays.delete(child);
-        this.replayRoots.delete(child);
-        this.replayedChildStates.delete(child);
-      }
-    }
+    readonly logger: Logger,
+    /** Serves the client's `acp` MCP servers to Claude Code (see `mcp-servers.ts`). */
+    private readonly mcp: McpOverAcp,
+  ) {
+    this.auth = new V2Auth(ctx, logger, {
+      routeChanged: () => this.restarts.reroute(),
+      probed: (kind) => this.guard.probed(kind),
+    });
+    this.guard = new SubscriptionGuard(this.auth, logger, (sessionId) =>
+      this.restarts.accountMayHaveChanged(sessionId),
+    );
+    this.restarts = new SessionRestarts({
+      logger,
+      active: (sessionId) => this.sessions.get(sessionId),
+      start: (sessionId, params) => this.restartSession(sessionId, params),
+      lost: async (sessionId, previous, error) => {
+        await previous.retire();
+        if (this.sessions.get(sessionId) === previous) {
+          this.stop(
+            sessionId,
+            error instanceof RequestError
+              ? new RequestError(
+                  error.code,
+                  `${error.message} Then resume the session to continue.`,
+                  error.data,
+                )
+              : "Claude Code could not start again. Resume the session to continue.",
+          );
+        }
+      },
+      send: (notification) => this.send(notification),
+    });
   }
 
-  /**
-   * Sends a v2 session update, and logs rather than rejects when that fails.
-   * It and {@link sessionUpdate} hand updates to the connection synchronously,
-   * so they go out in the order of the calls. The agent's consumer awaits each
-   * of its updates before it reports the next turn event, so a turn's state
-   * follows the output that came before it. (An update the consumer is still
-   * routing can be overtaken by an event from elsewhere, such as a permission
-   * request opening.)
-   */
-  send(notification: v2.UpdateSessionNotification): Promise<void> {
-    return this.ctx
-      .notify(v2.methods.client.session.update, this.background.stamp(notification))
-      .catch((error) => {
+  // --- SessionConnection ---------------------------------------------------
+
+  /** Sends the update, after the `replay_complete` of a replay that holds it (see {@link heldBy}). */
+  send(notification: v2.UpdateSessionNotification): void {
+    // Before the client can name the child that a `subagent_update` announces.
+    this.children.sending(notification);
+    const send = () => {
+      // When the update goes out, after a replay that holds it: an MCP request
+      // names no child session whose `subagent_update` still waits.
+      this.mcp.sending(notification);
+      this.ctx.notify(v2.methods.client.session.update, notification).catch((error) => {
         this.logger.error(`Failed to send a ${notification.update.sessionUpdate} update:`, error);
       });
+    };
+    const held = this.heldBy(notification.sessionId);
+    if (held === undefined) send();
+    else this.replays.defer(held, send, notification.sessionId);
   }
 
-  extNotification(method: string, params: Record<string, unknown>): Promise<void> {
-    if (!isExtensionMethod(method)) {
-      return Promise.reject(new Error(`${method} is not an ACP extension method`));
-    }
-    return this.ctx.notify(method, params);
+  /**
+   * The session whose replay holds what the session `sessionId` sends now
+   * (see `replay-hold.ts`): itself, or the root session of a subagent's
+   * session.
+   */
+  private heldBy(sessionId: string): string | undefined {
+    if (!this.replays.any) return undefined;
+    if (this.replays.holds(sessionId)) return sessionId;
+    const root = this.ownerOfChild(sessionId)?.sessionId;
+    return root !== undefined && this.replays.holds(root) ? root : undefined;
   }
 
-  async sessionUpdate({ update, ...notification }: AcpSessionNotification): Promise<void> {
-    // A subagent that a replay announces replays too, so its messages are
-    // cleared before their first replayed chunk, as the parent's are.
-    if (
-      update.sessionUpdate === "subagent_update" &&
-      this.replays.has(notification.sessionId) &&
-      !this.replays.has(update.sessionId)
-    ) {
-      this.replays.set(update.sessionId, new Set());
-      this.replayRoots.set(
-        update.sessionId,
-        this.replayRoots.get(notification.sessionId) ?? notification.sessionId,
-      );
-    }
-    const updates = this.v2Updates(notification.sessionId, update).flatMap((v2Update) => {
-      const clear = this.replayClear(notification.sessionId, v2Update);
-      return clear ? [clear, v2Update] : [v2Update];
-    });
-    // A subagent's work state also goes to the child's own stream, after the
-    // parent's copy. During a replay, only its last state goes, after the
-    // replay (see `replayedChildStates`).
-    let childState = v2ChildStateUpdate(update);
-    if (childState && this.replays.has(notification.sessionId)) {
-      this.replayedChildStates.set(childState.sessionId, childState);
-      childState = undefined;
-    }
-    // Every update goes to the connection before any is awaited, so an update
-    // that another call sends meanwhile cannot come between them. The parent's
-    // copy is stamped first: a child's announcement starts its list.
-    const stamped = [
-      ...updates.map((v2Update) => this.background.stamp({ ...notification, update: v2Update })),
-      ...(childState ? [this.background.stamp(childState)] : []),
-    ];
-    await Promise.all(
-      stamped.map((v2Notification) =>
-        this.ctx.notify(v2.methods.client.session.update, v2Notification),
+  /**
+   * Sends a request of the session `sessionId` to the client, after the
+   * `replay_complete` of a replay that holds it (see {@link heldBy}). A
+   * request that `signal` withdrew while it waited is not sent, and rejects.
+   */
+  private afterReplay<T>(
+    sessionId: string | undefined,
+    signal: AbortSignal,
+    send: () => Promise<T>,
+  ): Promise<T> {
+    const held = sessionId === undefined ? undefined : this.heldBy(sessionId);
+    if (sessionId === undefined || held === undefined) return send();
+    return new Promise((resolve, reject) =>
+      this.replays.defer(
+        held,
+        () => {
+          if (signal.aborted) reject(new Error("The request was withdrawn"));
+          else send().then(resolve, reject);
+        },
+        sessionId,
       ),
     );
   }
 
-  /**
-   * The v2 updates of a v1 update: for a tool call report, the updates of its
-   * terminal first (see {@link V2Terminals}), then the report itself, with the
-   * `_meta` keys that it changes (see {@link V2ToolCallMeta}), and during a
-   * replay the `_meta` of a tool call that the report cleared.
-   */
-  private v2Updates(
-    sessionId: string,
-    update: AcpSessionNotification["update"],
-  ): v2.SessionUpdate[] {
-    if (update.sessionUpdate !== "tool_call" && update.sessionUpdate !== "tool_call_update") {
-      const v2Update = v2SessionUpdate(update);
-      return v2Update ? [v2Update] : [];
-    }
-    const { terminal, report } = this.terminals.split(sessionId, update);
-    if (!report) return terminal;
-    const starts = report.sessionUpdate === "tool_call";
-    const replaying = this.replays.has(sessionId);
-    // A v1 `tool_call` starts the tool call afresh, but v2 only has updates,
-    // which keep each field they leave out. The client may already hold this
-    // id: from an earlier report on this connection, or, during a replay, from
-    // before it (a client that resumes a session it showed before).
-    const restarts =
-      starts && (replaying || this.toolCallMeta.reported(sessionId, report.toolCallId));
-    const [reported, metaPatch] = this.toolCallMeta.apply(sessionId, report, starts, replaying);
-    const reportUpdate = restarts ? v2RestartedToolCall(reported) : v2SessionUpdate(reported);
-    const metaUpdate = metaPatch
-      ? v2SessionUpdate({ sessionUpdate: "tool_call_update", ...metaPatch })
-      : undefined;
-    return [
-      ...terminal,
-      ...(reportUpdate ? [reportUpdate] : []),
-      ...(metaUpdate ? [metaUpdate] : []),
-    ];
-  }
-
-  /**
-   * The update that clears the message of a replayed chunk, when it is the
-   * first replayed chunk of that message (see {@link replaying}).
-   */
-  private replayClear(sessionId: string, update: v2.SessionUpdate): v2.SessionUpdate | undefined {
-    const cleared = this.replays.get(sessionId);
-    if (!cleared) return undefined;
-    const kind = MESSAGE_OF_CHUNK.get(update.sessionUpdate);
-    if (!kind) return undefined;
-    const { messageId } = update as { messageId: string };
-    const key = `${kind} ${messageId}`;
-    if (cleared.has(key)) return undefined;
-    cleared.add(key);
-    return emptyMessage(kind, messageId);
-  }
-
-  async requestPermission(
-    params: AcpPermissionRequest,
-    signal?: AbortSignal,
-  ): Promise<RequestPermissionResponse> {
-    // The subject is an update of the tool call, with its stored `_meta`.
-    const toolCall = this.toolCallMeta.subject(params.sessionId, params.toolCall);
-    const response = await this.ctx.request(
-      v2.methods.client.session.requestPermission,
-      v2PermissionRequest({ ...params, toolCall }),
-      { cancellationSignal: signal, stopWaitingOnCancel: true },
+  requestPermission(
+    request: v2.RequestPermissionRequest,
+    signal: AbortSignal,
+  ): Promise<v2.RequestPermissionResponse> {
+    // Aborting `signal` sends `$/cancel_request`, and stops waiting for the answer.
+    return this.afterReplay(request.sessionId, signal, () =>
+      this.ctx.request(v2.methods.client.session.requestPermission, request, {
+        cancellationSignal: signal,
+        stopWaitingOnCancel: true,
+      }),
     );
-    return v1PermissionResponse(response);
   }
 
-  // Elicitation is the same in v1 and v2.
   createElicitation(
-    params: CreateElicitationRequest,
-    signal?: AbortSignal,
+    request: CreateElicitationRequest,
+    signal: AbortSignal,
   ): Promise<CreateElicitationResponse> {
-    return this.ctx.request(
-      v2.methods.client.elicitation.create,
-      // The v1 types accept a property schema with any tag; the v2 types accept
-      // one only in a received value. As on v1, an MCP server's schema is
-      // relayed here unchanged, so this cast does not check it.
-      params as v2.CreateElicitationRequest,
-      { cancellationSignal: signal, stopWaitingOnCancel: true },
+    // An elicitation of a request, not of a session, names no session.
+    const sessionId = (request as { sessionId?: unknown }).sessionId;
+    return this.afterReplay(typeof sessionId === "string" ? sessionId : undefined, signal, () =>
+      this.ctx.request(v2.methods.client.elicitation.create, v2ElicitationRequest(request), {
+        cancellationSignal: signal,
+        stopWaitingOnCancel: true,
+      }),
     );
   }
 
@@ -473,39 +365,1267 @@ class V2ClientConnection implements AcpClient {
     return this.ctx.notify(v2.methods.client.elicitation.complete, params);
   }
 
-  // v2 has no client file system. The agent never calls these on v2, because
-  // `v1InitializeRequest` reports no `fs` capability.
-  readTextFile(): Promise<never> {
-    return Promise.reject(new Error("ACP v2 has no client file system"));
+  ended(session: V2Session): void {
+    // The old query of a restart that replaced it already.
+    if (this.sessions.get(session.sessionId) !== session) return;
+    this.stop(session.sessionId, "Claude Code stopped. Resume the session to continue.");
   }
 
-  writeTextFile(): Promise<never> {
-    return Promise.reject(new Error("ACP v2 has no client file system"));
+  /** The session's query ended: a later `session/resume` starts it again from its transcript. */
+  private stop(sessionId: string, reason: string | RequestError): void {
+    this.sessions.delete(sessionId);
+    this.stopped.set(sessionId, reason);
+    this.translator.forget(sessionId);
+    this.auth.sessionEnded(sessionId);
+    this.guard.sessionEnded(sessionId);
+    this.restarts.forget(sessionId);
+  }
+
+  signedOut(sessionId: string): void {
+    this.guard.signedOut(sessionId);
+  }
+
+  // --- Requests --------------------------------------------------------------
+
+  /**
+   * The v2 handshake. An AIR client gets the AIR capabilities that this core
+   * serves in the response's `_meta` (see `air.ts`).
+   */
+  initialize(request: v2.InitializeRequest): v2.InitializeResponse {
+    this.clientCapabilities = request.capabilities;
+    this.elicitation = {
+      form: request.capabilities?.elicitation?.form != null,
+      url: request.capabilities?.elicitation?.url != null,
+    };
+    this.air = airSupport(request.capabilities);
+    this.promptSuggestions = {
+      meta: this.air.client,
+      update: clientTakesPromptSuggestions(request.capabilities?.session),
+    };
+    const { authMethods, auth, _meta } = this.auth.initialize(request.capabilities);
+    const airMeta = airInitializeMeta(this.air);
+    return {
+      _meta: { ...airMeta, sessionRead: SESSION_READ_CAPABILITY },
+      protocolVersion: v2.PROTOCOL_VERSION,
+      info: { name: packageJson.name, title: "Claude Agent", version: packageJson.version },
+      capabilities: {
+        session: V2_SESSION_CAPABILITIES,
+        // `providers/list`, `set`, and `disable`, served for every client.
+        providers: {},
+        auth,
+        _meta: {
+          ..._meta,
+          lody: { sessionArchive: LODY_SESSION_ARCHIVE_CAPABILITY },
+        },
+      },
+      authMethods,
+    };
+  }
+
+  async readSession(params: unknown, signal: AbortSignal): Promise<{ cursorId?: string }> {
+    const sessionId = (params as { sessionId?: unknown } | null | undefined)?.sessionId;
+    if (typeof sessionId === "string" && this.children.has(sessionId)) {
+      throw restrictedChild(sessionId, "read");
+    }
+    const capabilities = this.clientCapabilities;
+    return this.sessionReads.read(params, {
+      protocol: 2,
+      capabilities,
+      cursors: true,
+      signal,
+      isOpen: (sessionId) =>
+        this.sessions.has(sessionId) || this.stopped.has(sessionId) || this.starting.has(sessionId),
+      replay: (sessionId, cwd, observeStorage) =>
+        renderSessionRead(sessionId, cwd, this.logger, capabilities, observeStorage),
+      send: (frame) =>
+        this.ctx.notify(v2.methods.client.session.update, frame as v2.UpdateSessionNotification),
+    });
+  }
+
+  /**
+   * `session/prompt`. Each prompt reads the auth identity again, as on v1. A
+   * restart of the session's query that is due runs first (see
+   * `restarts.ts`), then the subscription guard judges the account, among
+   * the session's prompts (see `V2Session.prompt`). The restart's await
+   * happens only when one is due, so the prompts of a session keep their
+   * order.
+   *
+   * Not `async`, and the session's promise is returned as is: the response
+   * then goes out before the turn's `running`, which the session sends right
+   * after it resolves the prompt. Nothing enforces this
+   * order but the number of promise hops (v2 allows either), and the golden
+   * files of the scenarios (`acp-scenarios-v2.test.ts`) hold it.
+   */
+  prompt(params: v2.PromptRequest, signal: AbortSignal): Promise<v2.PromptResponse> {
+    const prompt = () =>
+      this.session(params.sessionId, "prompt").prompt(params, signal, (query) =>
+        this.guard.beforePrompt(params.sessionId, query),
+      );
+    try {
+      this.session(params.sessionId, "prompt");
+      this.auth.promptStarted(params.sessionId);
+      const restart = this.restarts.beforePrompt(params.sessionId);
+      return restart ? restart.then(prompt) : prompt();
+    } catch (error) {
+      return Promise.reject(error);
+    }
+  }
+
+  async newSession(params: v2.NewSessionRequest): Promise<v2.NewSessionResponse> {
+    const sessionId = randomUUID();
+    const initial = initialConfigRequests(sessionId, params.configOptions);
+    const session = await this.startSession(sessionId, params, undefined);
+    await session.setInitialConfigOptions(initial);
+    const response = { sessionId, ...(await this.setupFields(session)) };
+    this.afterSetup(session, params);
+    return response;
+  }
+
+  setLodySessionArchived(sessionId: string, archived: boolean): Promise<Record<string, never>> {
+    return setLodySessionArchived(
+      sessionId,
+      archived,
+      (id) => this.sessions.has(id) || this.starting.has(id) || this.stopped.has(id),
+    );
+  }
+
+  /**
+   * Copies the session's transcript into a new session (`forkSession`), and
+   * starts it from the copy, so the client can prompt it at once. The
+   * request's `configOptions` are set on the fork, over what the copy starts
+   * with.
+   */
+  async forkSession(params: v2.ForkSessionRequest): Promise<v2.ForkSessionResponse> {
+    if (this.children.has(params.sessionId)) throw restrictedChild(params.sessionId, "fork");
+    // Rejects bad `configOptions`, a bad `cwd` or MCP server before the transcript is copied.
+    const initial = initialConfigRequests(params.sessionId, params.configOptions);
+    await validatedSetup(params);
+    const forkTurnId = getLodyForkTurnId(params._meta);
+    if (forkTurnId) {
+      const sessionId = randomUUID();
+      const session = await this.startSession(sessionId, params, params.sessionId, undefined, {
+        forkTurnId,
+      });
+      await session.setInitialConfigOptions(initial.map((entry) => ({ ...entry, sessionId })));
+      const response = { sessionId, ...(await this.setupFields(session)) };
+      this.afterSetup(session, params);
+      return response;
+    }
+    const { sessionId } = await forkSession(v1ForkSessionRequest(params), {
+      logger: this.logger,
+      messageIdForGrouping,
+    });
+    const session = await this.startSession(sessionId, params, sessionId);
+    // The entries are the fork's: only the copy gave it its id.
+    await session.setInitialConfigOptions(initial.map((entry) => ({ ...entry, sessionId })));
+    const response = { sessionId, ...(await this.setupFields(session)) };
+    this.afterSetup(session, params);
+    return response;
+  }
+
+  /**
+   * Resumes a stored session, or attaches to a live one. With `replayFrom:
+   * { type: "start" }` the stored history replays first, and
+   * `replay_complete` ends it, also when the history is empty. Either way,
+   * the state snapshot goes out after any replay and before the response.
+   * The request's `configOptions` are set before the replay, on an active
+   * session too.
+   *
+   * From the request to `replay_complete`, the session and its subagent
+   * sessions send only the replay. What they send besides, such as the
+   * output of work that goes on in an active session, goes out after
+   * `replay_complete` (see `replay-hold.ts`). A resume that fails sends no
+   * `replay_complete`, and then what the session held.
+   */
+  resumeSession(params: v2.ResumeSessionRequest): Promise<v2.ResumeSessionResponse> {
+    const { sessionId } = params;
+    const run = this.sessionReads.transition(sessionId, "open", () => this.resume(params));
+    let runs = this.resuming.get(sessionId);
+    if (!runs) this.resuming.set(sessionId, (runs = new Set()));
+    runs.add(run);
+    const settled = () => {
+      runs.delete(run);
+      if (runs.size === 0 && this.resuming.get(sessionId) === runs) this.resuming.delete(sessionId);
+    };
+    run.then(settled, settled);
+    return run;
+  }
+
+  /** The handler of {@link resumeSession}. */
+  private async resume(params: v2.ResumeSessionRequest): Promise<v2.ResumeSessionResponse> {
+    const { sessionId, replayFrom } = params;
+    if (replayFrom != null && replayFrom.type !== "start") {
+      throw RequestError.invalidParams(
+        { replayFrom },
+        `Replaying from a ${replayFrom.type} cursor is not supported`,
+      );
+    }
+    if (this.children.has(sessionId)) throw restrictedChild(sessionId, "resume");
+    const initial = initialConfigRequests(sessionId, params.configOptions);
+    // No await before it: nothing of the session goes out between the request and the hold.
+    const release = replayFrom != null ? this.replays.begin(sessionId) : undefined;
+    try {
+      return await this.resumeHeld(params, initial, release);
+    } finally {
+      // A resume that failed before its `replay_complete`.
+      release?.();
+    }
+  }
+
+  /**
+   * {@link resume}, once the request is valid. `release` ends the hold of a
+   * resume that replays.
+   */
+  private async resumeHeld(
+    params: v2.ResumeSessionRequest,
+    initial: v2.SetSessionConfigOptionRequest[],
+    release: (() => void) | undefined,
+  ): Promise<v2.ResumeSessionResponse> {
+    const { sessionId, replayFrom } = params;
+    // The replay: the messages before each compaction too, unless reading them fails.
+    const acrossCompactions = (chain: Promise<SessionMessage[]>, cwd: string) => {
+      // The rewind cut comes first: the dropped turns get no replay and no cursor.
+      const messages = chain.then(async (read) =>
+        readHistoryAcrossCompactions(
+          sessionId,
+          await cutAtRewindPoint(sessionId, read, this.logger),
+          this.logger,
+          cwd,
+        ),
+      );
+      // A resume that fails before the replay leaves them unawaited.
+      chain.catch(() => {});
+      messages.catch(() => {});
+      return messages;
+    };
+    await this.restarts.settled(sessionId);
+    // A concurrent resume of this session started its query: this one then
+    // attaches to the session that it started.
+    await this.startSettled(sessionId);
+    let session = this.sessions.get(sessionId);
+    let replayed: Promise<SessionMessage[]> | undefined;
+    if (session) {
+      // Read first, so the history ends as close to the request as it can.
+      // The session's work goes on, and what it sends from the request on
+      // follows `replay_complete`: an update that the history had too would
+      // reach the client twice.
+      if (replayFrom != null) {
+        replayed = acrossCompactions(
+          getSessionMessages(sessionId, { dir: session.cwd }),
+          session.cwd,
+        );
+      }
+      // Resuming the active session synchronizes it again. Its work goes on,
+      // and the request's MCP servers and additional directories replace the
+      // session's.
+      const request = await validatedSetup(params);
+      assertCwdOf(session, request.cwd, "resume it");
+      const rootsChanged = !sameDirectories(
+        request.additionalDirectories ?? [],
+        session.additionalDirectories,
+      );
+      const systemPromptChanged =
+        JSON.stringify(params.systemPrompt ?? null) !==
+        JSON.stringify(this.restarts.systemPromptOf(sessionId) ?? null);
+      if (rootsChanged || systemPromptChanged) {
+        // Claude Code cannot replace launch roots or system prompts while work or requests remain.
+        if (!session.canReplaceRoots()) {
+          if (rootsChanged) {
+            throw RequestError.invalidParams(
+              { additionalDirectories: request.additionalDirectories ?? [] },
+              "Workspace roots cannot change while work or input requests remain. Resume with the current roots, or try again after work ends.",
+            );
+          }
+          throw RequestError.invalidParams(
+            undefined,
+            "Changing systemPrompt requires an idle session",
+          );
+        }
+        await this.restarts.rootsChanged(sessionId, params);
+        session = this.sessions.get(sessionId);
+        if (
+          !session ||
+          (rootsChanged &&
+            !sameDirectories(request.additionalDirectories ?? [], session.additionalDirectories))
+        ) {
+          throw RequestError.internalError(
+            { sessionId },
+            "The session could not activate the workspace roots. Try resuming it again.",
+          );
+        }
+      } else {
+        const served = await this.mcpServersOf(
+          sessionId,
+          request,
+          clientOptions(params._meta),
+          session.mcpServersRefused,
+        );
+        await session.setMcpServers(served.configs, served.unserved);
+        const unhooked = this.mcp.sessionServersChanged(
+          sessionId,
+          session.mcpServersRefused ? [] : request.mcpServers,
+        );
+        if (unhooked.length > 0) {
+          this.logger.log(
+            `Session ${sessionId}: the MCP requests of ${unhooked.join(", ")} name no session ` +
+              "until the session's query starts again. The running query started without " +
+              "the hooks that report their tool uses.",
+          );
+        }
+        this.restarts.track(sessionId, params);
+      }
+    } else {
+      // One read of the transcript serves the replay and the resumed model.
+      const history =
+        replayFrom != null ? getSessionMessages(sessionId, { dir: params.cwd }) : undefined;
+      // The read across compactions overlaps the start of the query.
+      if (history) replayed = acrossCompactions(history, params.cwd);
+      session = await this.startSession(sessionId, params, sessionId, history);
+    }
+    await session.setInitialConfigOptions(initial);
+    let subagents: SubagentReplay | undefined;
+    if (replayed) {
+      const messages = await replayed;
+      subagents = await session.tasks.loadReplay(messages);
+      this.replay(session, messages, subagents);
+      release?.();
+      // A notice is not history, so it follows `replay_complete`.
+      subagents?.reportMissingHistory();
+      // A `subagent_update` after its parent's `replay_complete` is current,
+      // and so is a `state_update` of the child: the replayed children's
+      // current states go out here, before the snapshot and the response.
+      subagents?.currentStates();
+    }
+    // The current title, after the replay and before the state.
+    await session.reports.publishTitle();
+    for (const notification of session.resumeSnapshot()) this.send(notification);
+    const response = await this.setupFields(session);
+    this.afterSetup(session, params);
+    return response;
+  }
+
+  /**
+   * Replays `messages`, the history of `session`, with the histories of its
+   * subagents (`subagents`), and ends the replay: each replayed child's
+   * `replay_complete` (see `SubagentReplay.finish`), then the session's. An
+   * AIR client that declared `loadReplayEnd` gets AIR's own mark after it.
+   * Then each live child that the history did not have is announced again and
+   * gets its `replay_complete` (see `SessionTasks.unreplayedChildren`), ahead
+   * of what the replay held of it. All in one synchronous step, as
+   * `ReplayHolds.replay` requires.
+   */
+  private replay(
+    session: V2Session,
+    messages: SessionMessage[],
+    subagents: SubagentReplay | undefined,
+  ): void {
+    const { sessionId } = session;
+    this.replays.replay(() => {
+      replaySessionHistory(
+        (notification) => this.send(notification),
+        session.output,
+        messages,
+        subagents,
+        {
+          background: session.tasks.backgroundWork(sessionId),
+          running: session.tasks.replayedBackground(sessionId),
+        },
+      );
+      const end = replayEndUpdate(this.clientCapabilities);
+      if (end) this.send({ sessionId, update: end });
+      const unreplayed = session.tasks.unreplayedChildren(
+        (child) => subagents?.announced(child) === true,
+        this.replays.senders(sessionId),
+      );
+      for (const notification of unreplayed) this.send(notification);
+    });
+  }
+
+  async listSessions(params: v2.ListSessionsRequest): Promise<v2.ListSessionsResponse> {
+    if (params.cwd != null && !path.isAbsolute(params.cwd)) {
+      throw RequestError.invalidParams({ cwd: params.cwd }, "cwd must be an absolute path");
+    }
+    const offset = listOffset(params.cursor);
+    // One more than a page tells whether a next page exists.
+    const stored = await listSessions({
+      dir: params.cwd ?? undefined,
+      includeWorktrees: false,
+      limit: SESSION_LIST_PAGE_SIZE + 1,
+      offset,
+    });
+    const sessions = stored.slice(0, SESSION_LIST_PAGE_SIZE).flatMap((session) =>
+      session.cwd
+        ? [
+            {
+              sessionId: session.sessionId,
+              cwd: session.cwd,
+              title: sanitizeTitle(session.summary),
+              updatedAt: new Date(session.lastModified).toISOString(),
+            },
+          ]
+        : [],
+    );
+    return stored.length > SESSION_LIST_PAGE_SIZE
+      ? { sessions, nextCursor: `offset:${offset + SESSION_LIST_PAGE_SIZE}` }
+      : { sessions };
+  }
+
+  /**
+   * `session/status`. `open`, with its foreground state, for a session whose
+   * query runs here. Every other session is `saved` or unknown by its stored
+   * transcript (see `session-status.ts`): one that a resume is still
+   * starting, and one whose query ended without `session/close`, which a
+   * resume starts again.
+   *
+   * A subagent's session does not advertise `status`, and is refused like
+   * its other requests. Its parent's `subagent_update` reports its state.
+   *
+   * It waits for no resume, restart or close, and changes nothing.
+   */
+  async sessionStatus({ sessionId }: v2.SessionStatusRequest): Promise<v2.SessionStatusResponse> {
+    const session = this.sessions.get(sessionId);
+    if (session) return { status: "open", state: session.statusState() };
+    if (this.children.has(sessionId)) throw restrictedChild(sessionId, "ask the status of");
+    return savedSessionStatus(sessionId);
+  }
+
+  /**
+   * `session/options`: the config options and commands that `session/new`
+   * with the same `cwd`, additional directories and `_meta` would answer
+   * with, or `session/resume` of `sessionId`.
+   *
+   * An active session answers with what it has now. Otherwise a query starts
+   * as the session's would, without MCP servers, and closes once its options
+   * are read. So the commands lack the MCP prompts, and a failed read of the
+   * commands leaves them out. The query does not persist
+   * (`persistSession: false`): it stores no session, and it does not write to
+   * the transcript of `sessionId`. Claude Code runs the user's `SessionStart`
+   * hooks in it, as in every query.
+   *
+   * It sends no update, and it creates, resumes and changes no session. A
+   * `sessionId` without a stored conversation fails with `-32002`. A start
+   * that would fail fails it too, e.g. when Claude Code skipped an invalid
+   * settings file.
+   */
+  async sessionOptions(params: v2.SessionOptionsRequest): Promise<v2.SessionOptionsResponse> {
+    const { sessionId } = params;
+    const setup: v2.NewSessionRequest = {
+      cwd: params.cwd,
+      additionalDirectories: params.additionalDirectories,
+      _meta: params._meta,
+    };
+    let session: V2Session | undefined;
+    if (sessionId != null) {
+      if (this.children.has(sessionId)) throw restrictedChild(sessionId, "read the options of");
+      // A restart or a resume that runs makes the session active.
+      await this.restarts.settled(sessionId);
+      await this.startSettled(sessionId);
+      session = this.sessions.get(sessionId);
+    }
+    const fields = (config: SessionConfig, commands: v2.AvailableCommand[]) => ({
+      configOptions: config.options(),
+      // An omitted list means none, like an empty one.
+      ...(commands.length > 0 ? { availableCommands: commands } : {}),
+    });
+    const listed = (commands: SessionCommands) =>
+      commands.list().catch((error: unknown) => {
+        this.logger.error("session/options: failed to read the commands", error);
+        return [];
+      });
+    if (session) {
+      assertCwdOf(session, (await validatedSetup(setup)).cwd, "ask for its options");
+      return fields(session.config, await listed(session.commands));
+    }
+    // The probe's own id: its records never meet those of the session `sessionId`.
+    const probeId = randomUUID();
+    const probe = await this.openQuery(probeId, setup, sessionId ?? undefined, undefined, {
+      persist: false,
+    });
+    try {
+      return fields(
+        probe.config,
+        await listed(new SessionCommands(probe.query, sessionAdapterOptions(setup).remoteSession)),
+      );
+    } finally {
+      probe.query.close();
+      probe.settings.dispose();
+      this.auth.sessionEnded(probeId);
+      this.guard.sessionEnded(probeId);
+    }
+  }
+
+  /** Closing is idempotent: a session that is not active closes at once. */
+  async closeSession({ sessionId }: v2.CloseSessionRequest): Promise<v2.CloseSessionResponse> {
+    if (this.children.has(sessionId)) throw restrictedChild(sessionId, "close");
+    return this.sessionReads.transition(sessionId, "close", () => this.close(sessionId));
+  }
+
+  private async close(sessionId: string): Promise<v2.CloseSessionResponse> {
+    // A restart that runs ends first, so the close ends the session it started.
+    await this.restarts.closing(sessionId);
+    // A resume that runs answers first: the close ends what it started, and
+    // its updates go out before the close response.
+    await this.setupSettled(sessionId);
+    this.stopped.delete(sessionId);
+    // A closed session is no longer active here: only its stored messages keep their keys.
+    this.promptKeys.delete(sessionId);
+    const session = this.sessions.get(sessionId);
+    if (session) {
+      await session.close();
+      if (this.sessions.get(sessionId) === session) this.sessions.delete(sessionId);
+      this.translator.forget(sessionId);
+      this.auth.sessionEnded(sessionId);
+      this.guard.sessionEnded(sessionId);
+    }
+    this.restarts.closed(sessionId);
+    // After the close's last updates, which name the session's children.
+    this.children.rootClosed(sessionId);
+    this.mcp.sessionClosed(sessionId);
+    return {};
+  }
+
+  /** Deleting a session that does not exist succeeds, as v2 asks. */
+  async deleteSession({ sessionId }: v2.DeleteSessionRequest): Promise<v2.DeleteSessionResponse> {
+    if (this.children.has(sessionId)) throw restrictedChild(sessionId, "delete");
+    return this.sessionReads.transition(sessionId, "close", async () => {
+      // A resume that runs, or its start, may make the session live.
+      await this.setupSettled(sessionId);
+      const live = this.sessions.get(sessionId);
+      if (live || this.stopped.has(sessionId)) await this.close(sessionId);
+      try {
+        // After a `session/set_title` of the session in flight.
+        const remove = () => deleteSession(sessionId, live ? { dir: live.cwd } : undefined);
+        await (this.transcripts ? this.transcripts.exclusive(sessionId, remove) : remove());
+      } catch (error) {
+        // A session without a transcript, such as one never prompted, has nothing to delete.
+        if (error instanceof Error && /not found/i.test(error.message)) return {};
+        throw error;
+      }
+      return {};
+    });
+  }
+
+  /**
+   * `session/set_title`, as the v1 core does it (see `session-index/rename.ts`).
+   * The session need not be active. An active one publishes the title, and no
+   * generated title replaces it.
+   */
+  async setTitle(params: v2.SetSessionTitleRequest): Promise<v2.SetSessionTitleResponse> {
+    const request = parseRenameSessionRequest(params);
+    const { sessionId } = request;
+    if (this.children.has(sessionId)) throw restrictedChild(sessionId, "retitle");
+    // Renamed through the query that runs once a restart or resume settled.
+    await this.restarts.settled(sessionId);
+    await this.setupSettled(sessionId);
+    const writer = (this.transcripts ??= transcriptWriter(this.logger));
+    for (;;) {
+      const session = this.sessions.get(sessionId);
+      const title = await renameSession(writer, request, session?.reports.retitled());
+      // A restart or resume started another query of the session while the
+      // rename ran: its CLI may hold the old title and write it back, so it
+      // is renamed too. A session that only closed took the title already.
+      const now = this.sessions.get(sessionId);
+      if (now === undefined || now === session) return { title };
+    }
+  }
+
+  async setConfigOption(
+    params: v2.SetSessionConfigOptionRequest,
+  ): Promise<v2.SetSessionConfigOptionResponse> {
+    // On the new query, when a restart runs.
+    await this.restarts.settled(params.sessionId);
+    const configOptions = await this.session(params.sessionId, "configure").setConfigOption(params);
+    return { configOptions };
+  }
+
+  /**
+   * The active session `sessionId`, for a request that `method` names. A
+   * subagent's session takes no such request: the client can only watch it
+   * and cancel its run.
+   */
+  session(sessionId: string, method: string): V2Session {
+    const session = this.sessions.get(sessionId);
+    if (session) return session;
+    if (this.children.has(sessionId)) throw restrictedChild(sessionId, method);
+    throw this.inactive(sessionId);
+  }
+
+  /** The error of a request of `sessionId`, which is not running. */
+  private inactive(sessionId: string): RequestError {
+    const stopped = this.stopped.get(sessionId);
+    if (stopped instanceof RequestError) return stopped;
+    return stopped !== undefined
+      ? RequestError.internalError({ sessionId }, stopped)
+      : RequestError.sessionNotFound(sessionId);
+  }
+
+  async cancel(sessionId: string): Promise<void> {
+    this.restarts.cancelled(sessionId);
+    const session = this.sessions.get(sessionId);
+    if (session) return session.cancel();
+    await this.ownerOfChild(sessionId)?.tasks.cancelChild(sessionId);
+  }
+
+  /** `terminal/cancel` and `tool_call/cancel`: stops a listed item of a session or a child. */
+  async cancelItem(
+    sessionId: string,
+    target: { terminalId: string } | { toolCallId: string },
+  ): Promise<Record<string, never>> {
+    const root = this.sessions.get(sessionId) ?? this.ownerOfChild(sessionId);
+    // A subagent's session is known to the client also when its root's query
+    // ended: it lists nothing then.
+    if (!root && !this.children.has(sessionId)) throw this.inactive(sessionId);
+    if (!root || !(await root.tasks.cancelItem(sessionId, target))) {
+      throw "terminalId" in target
+        ? RequestError.invalidParams(
+            { sessionId, terminalId: target.terminalId },
+            `Terminal ${target.terminalId} is not a command running in the background, so it cannot be cancelled.`,
+          )
+        : RequestError.invalidParams(
+            { sessionId, toolCallId: target.toolCallId },
+            `Tool call ${target.toolCallId} is not running in the background, so it cannot be cancelled.`,
+          );
+    }
+    return {};
+  }
+
+  /**
+   * The active root session that `sessionId` is a subagent session of.
+   * Undefined also for a child whose root's query ended.
+   */
+  private ownerOfChild(sessionId: string): V2Session | undefined {
+    const root = this.children.rootOf(sessionId);
+    return root === undefined ? undefined : this.sessions.get(root);
+  }
+
+  async dispose(): Promise<void> {
+    await this.restarts.dispose();
+    await Promise.all([...this.starting.keys()].map((sessionId) => this.startSettled(sessionId)));
+    const sessions = [...this.sessions.values()];
+    this.sessions.clear();
+    this.stopped.clear();
+    this.promptKeys.clear();
+    await Promise.all(sessions.map((session) => session.close()));
+  }
+
+  // --- Session setup -----------------------------------------------------------
+
+  /**
+   * Starts the query of the live session `sessionId` again, resuming its
+   * conversation (see `restarts.ts`). Claude Code writes the conversation at
+   * the first prompt, so a session never prompted has none to resume: it
+   * starts afresh under the same id.
+   */
+  private async restartSession(sessionId: string, params: SetupParams): Promise<V2Session> {
+    try {
+      return await this.startSession(sessionId, params, sessionId);
+    } catch (error) {
+      if (!(
+        error instanceof RequestError && error.code === RequestError.sessionNotFound(sessionId).code
+      )) {
+        throw error;
+      }
+      return this.startSession(sessionId, params, undefined);
+    }
+  }
+
+  /**
+   * The config options and commands of a setup response. When reading the
+   * commands fails, the response goes without them, and an
+   * `available_commands_update` with the commands, read again, follows it.
+   */
+  private async setupFields(session: V2Session): Promise<{
+    configOptions: v2.SessionConfigOption[];
+    availableCommands?: v2.AvailableCommand[];
+  }> {
+    const commands = await session.commands.list().catch((error: unknown) => {
+      this.logger.error(`Session ${session.sessionId}: failed to read its commands`, error);
+      // After the response, which the SDK sends once this handler returns.
+      setTimeout(() => {
+        session.sendCommands().catch((error: unknown) => {
+          this.logger.error(`Session ${session.sessionId}: failed to send its commands`, error);
+        });
+      }, 0);
+      return [];
+    });
+    return {
+      configOptions: session.config.options(),
+      // An omitted list means none, like an empty one.
+      ...(commands.length > 0 ? { availableCommands: commands } : {}),
+    };
+  }
+
+  /**
+   * Resolves once the resumes of `sessionId` that run now, and every start of
+   * it, settled, whether they succeeded or not. A resume that comes later is
+   * not waited for.
+   */
+  private async setupSettled(sessionId: string): Promise<void> {
+    const resumes = [...(this.resuming.get(sessionId) ?? [])];
+    await Promise.all(resumes.map((resume) => resume.catch(() => {})));
+    await this.startSettled(sessionId);
+  }
+
+  /**
+   * What follows a setup response: OAuth for its MCP servers, and a route
+   * restart that the session's start missed (`SessionRestarts.setupAnswered`).
+   * A restart that runs, such as for other additional directories, retires
+   * `session` and starts OAuth on the new query instead.
+   */
+  private afterSetup(session: V2Session, params: SetupParams): void {
+    if (!this.restarts.restarting(session.sessionId)) afterSetupResponse(session, params);
+    this.restarts.setupAnswered(session.sessionId);
+  }
+
+  /** Resolves once no start of `sessionId` runs, whether the starts succeeded or not. */
+  private async startSettled(sessionId: string): Promise<void> {
+    // Each wait can end with another start running, which began after it.
+    let start = this.starting.get(sessionId);
+    while (start) {
+      await start.catch(() => {});
+      start = this.starting.get(sessionId);
+    }
+  }
+
+  /**
+   * Starts the query of a session: a new one, or `resume` of a stored one
+   * (also a fork's copy), and tracks the start in {@link starting} until it
+   * settles. A resume checks that no start of `sessionId` runs right
+   * before, with no await in between. A restart's start is serialized by
+   * `restarts.ts`, which a resume and a close wait for first.
+   */
+  private startSession(
+    sessionId: string,
+    params: v2.NewSessionRequest | v2.ResumeSessionRequest | v2.ForkSessionRequest,
+    resume: string | undefined,
+    history?: Promise<SessionMessage[]>,
+    fork?: { forkTurnId?: string },
+  ): Promise<V2Session> {
+    const start = this.launchSession(sessionId, params, resume, history, fork);
+    this.starting.set(sessionId, start);
+    const settled = () => {
+      if (this.starting.get(sessionId) === start) this.starting.delete(sessionId);
+    };
+    start.then(settled, settled);
+    return start;
+  }
+
+  /** The query start of {@link startSession}: {@link openQuery}, then the session is active. */
+  private async launchSession(
+    sessionId: string,
+    params: v2.NewSessionRequest | v2.ResumeSessionRequest | v2.ForkSessionRequest,
+    resume: string | undefined,
+    /** The resumed transcript, when the caller reads it anyway (a replay). */
+    history?: Promise<SessionMessage[]>,
+    fork?: { forkTurnId?: string },
+  ): Promise<V2Session> {
+    const {
+      session,
+      query: q,
+      config,
+      models,
+      ...opened
+    } = await this.openQuery(sessionId, params, resume, history, fork);
+    session.reports.configure({
+      settings: opened.settings,
+      configuredSettings: opened.configured,
+      env: opened.env,
+      mcpServers: opened.request.mcpServers.map((server) => server.name),
+      unservedMcpServers: opened.unservedMcpServers,
+      mcpOAuth: this.elicitation.url && supportsMcpOAuth(q),
+      query: q,
+      model: { id: models.models.currentModelId, info: models.allowlistedModelInfo },
+    });
+    let keys = this.promptKeys.get(sessionId);
+    if (!keys) {
+      const { cwd } = opened.request;
+      keys = new PromptKeys(
+        sessionId,
+        () => storedPromptIds(sessionId, cwd, this.logger),
+        this.logger,
+      );
+      this.promptKeys.set(sessionId, keys);
+    }
+    keys.queryStarted(resume !== undefined);
+    session.start(q, config, opened.mcpServers, keys, {
+      resumed: resume !== undefined,
+      mcpServersRefused: opened.mcpServersRefused,
+    });
+    this.sessions.set(sessionId, session);
+    // The bridge hears of no server that the query started without.
+    this.mcp.sessionStarted(sessionId, opened.mcpServersRefused ? [] : opened.request.mcpServers);
+    this.stopped.delete(sessionId);
+    // A route change during the start did not find this session live.
+    this.restarts.track(sessionId, params, {
+      staleRoute: this.auth.routeGeneration !== opened.routeGeneration,
+    });
+    return session;
+  }
+
+  /**
+   * The SDK configs of a setup request's MCP servers. An `acp` server is
+   * served to Claude Code over this connection (see `mcp-servers.ts`). One
+   * that gets no endpoint is in `unserved`, and the session goes on without
+   * it.
+   */
+  private async sdkMcpServers(sessionId: string, servers: readonly McpServer[]) {
+    const served = await sdkMcpServers(servers, (server) => this.mcp.sdkConfig(this.ctx, server));
+    for (const server of served.unserved) {
+      this.logger.error(
+        `Session ${sessionId} runs without MCP server ${server.name}: ${server.error}`,
+      );
+    }
+    return served;
+  }
+
+  /**
+   * The MCP servers that a query of the session gets for a setup request: the
+   * request's servers (see {@link sdkMcpServers}) and the ones of the client's
+   * SDK options. `refused`: Claude Code refused to start the session's query
+   * with MCP servers, so it gets none, at its start and at a later resume of
+   * the active session (see `refusedMcpServers`).
+   */
+  private async mcpServersOf(
+    sessionId: string,
+    request: { mcpServers: readonly McpServer[] },
+    client: ReturnType<typeof clientOptions>,
+    refused: boolean,
+  ): Promise<SdkMcpServers> {
+    if (refused) {
+      return refusedMcpServers(mcpServerNames(request.mcpServers, client?.mcpServers));
+    }
+    const served = await this.sdkMcpServers(sessionId, request.mcpServers);
+    return { configs: { ...client?.mcpServers, ...served.configs }, unserved: served.unserved };
+  }
+
+  /**
+   * Starts the query of a session and builds its config. Its options are the
+   * client's `_meta.claudeCode.options` under the ones this core controls.
+   * The session is not active yet, and nothing of it goes out. The caller
+   * closes the query and disposes the settings when it does not keep them.
+   *
+   * `resume`: the stored session that the query resumes, `sessionId` itself
+   * but for a `session/options` probe. Without `persist`, Claude Code stores
+   * nothing of the query (see {@link sessionOptions}).
+   *
+   * When Claude Code refuses to start with the session's MCP servers, the
+   * query starts without them (see `startAroundRefusedMcpServers`).
+   */
+  private async openQuery(
+    sessionId: string,
+    params: v2.NewSessionRequest | v2.ResumeSessionRequest | v2.ForkSessionRequest,
+    resume: string | undefined,
+    /** The resumed transcript, when the caller reads it anyway (a replay). */
+    history?: Promise<SessionMessage[]>,
+    { persist = true, forkTurnId }: { persist?: boolean; forkTurnId?: string } = {},
+  ) {
+    const names = mcpServerNames(params.mcpServers, clientOptions(params._meta)?.mcpServers);
+    return startAroundRefusedMcpServers(names.length > 0, (withoutMcpServers) =>
+      this.startQuery(sessionId, params, resume, history, persist, withoutMcpServers, forkTurnId),
+    );
+  }
+
+  /**
+   * One start of {@link openQuery}. `mcpServersRefused`: Claude Code refused
+   * the start with the session's MCP servers, so this one is without them.
+   */
+  private async startQuery(
+    sessionId: string,
+    params: v2.NewSessionRequest | v2.ResumeSessionRequest | v2.ForkSessionRequest,
+    resume: string | undefined,
+    history: Promise<SessionMessage[]> | undefined,
+    persist: boolean,
+    mcpServersRefused: boolean,
+    forkTurnId?: string,
+  ) {
+    const request = await validatedSetup(params);
+    const client = clientOptions(params._meta);
+    // A resume stops at a pending rewind point, or the dropped turns come back.
+    // The `session/options` probe (`persist: false`) leaves the transcript and
+    // `rewind.json` alone.
+    const resumeSessionAt =
+      forkTurnId ??
+      (resume !== undefined && persist
+        ? await prepareRewoundResume(resume, this.logger)
+        : undefined);
+    const served = await this.mcpServersOf(sessionId, request, client, mcpServersRefused);
+    const mcpServers = served.configs;
+    // After a provider change that is still listing its models.
+    await this.auth.routeSettled();
+    // The resumed transcript's last model and mode.
+    const resumed =
+      resume === undefined
+        ? undefined
+        : history
+          ? {
+              ...(await readResumedTail(resume, this.logger, false)),
+              model: await history.then(resumedModelFromTranscript, () => undefined),
+            }
+          : await readResumedTail(resume, this.logger);
+    // Read before the settings watchers open: only a failed query start disposes them.
+    const configured = await configuredSettings(client?.settings, request.cwd);
+    const pathToClaudeCodeExecutable = await claudeCliPath();
+    const settings = new SettingsManager(request.cwd, { logger: this.logger });
+    await settings.initialize();
+    // A client can remove bypass from the session with `false`.
+    const allowBypass =
+      ALLOW_BYPASS &&
+      settings.getSettings().permissions?.disableBypassPermissionsMode !== "disable" &&
+      client?.allowDangerouslySkipPermissions !== false;
+    const allowAuto = !autoModeDisabled(settings.getSettings());
+    const spawnSettings = settings.getSettings();
+    const { mode, builtInDefault } = resolveInitialPermissionMode(
+      {
+        resumed: resumed?.permissionMode,
+        defaultMode: spawnSettings.permissions?.defaultMode,
+      },
+      this.logger,
+      { allowBypass, allowAuto },
+    );
+    // The settings stay live for the idle compaction (see `reports.ts`) until the session
+    // ends. They keep the values they read: their cwd and key helper.
+    const authStarted = this.auth.sessionStarting(settings);
+    const routeGeneration = this.auth.routeGeneration;
+    const routing = this.auth.routing();
+    const thinking = resolveThinkingConfig(
+      process.env.MAX_THINKING_TOKENS,
+      process.env.CLAUDE_CODE_THINKING_DISPLAY,
+      this.logger,
+    );
+    const clientPrompt = clientSystemPrompt(request.systemPrompt);
+    const input = new Pushable<SDKUserMessage>();
+    // A client can turn the affordance off (`_meta.claudeCode.options`). Then
+    // Claude Code's interrupt stops background tasks, so `session/cancel`
+    // could not leave listed work running, and the session lists none.
+    const perTaskStopAffordance = client?.perTaskStopAffordance !== false;
+    const additionalDirectories = [
+      ...(client?.additionalDirectories ?? []),
+      ...(request.additionalDirectories ?? []),
+    ];
+    const session = new V2Session(
+      sessionId,
+      request.cwd,
+      request.additionalDirectories ?? [],
+      this,
+      input,
+      perTaskStopAffordance,
+      additionalDirectories,
+      sessionAdapterOptions(params),
+    );
+    const elicitationOptions = session.elicitations.queryOptions();
+    const subagent = subagentHooks((input) => session.tasks.subagentHook(input));
+    // None for a query without `acp` servers. A resume cannot give a running
+    // query these hooks (see `McpOverAcp.sessionServersChanged`).
+    const mcpToolUse = this.mcp.toolUseHooks(
+      sessionId,
+      mcpServersRefused ? [] : request.mcpServers,
+      {
+        childSessions: true,
+        reporting: (agentId) => session.tasks.childSession(agentId),
+        // A subagent's child session has its agent id (see `tasks.ts`).
+        childSessionId: (agentId) => agentId,
+        definesAgent: (name) => session.tasks.configs.definesAgent(name),
+      },
+    );
+    const options: Options = {
+      systemPrompt: sessionSystemPrompt(clientPrompt, params._meta?.systemPrompt),
+      settingSources: ["user", "project", "local"],
+      ...(thinking !== undefined && { thinking }),
+      // Claude Code's interrupt then spares background tasks, which the
+      // client stops one at a time: `session/cancel` must leave listed work
+      // running. Before the client's options.
+      perTaskStopAffordance: true,
+      // The predicted follow-up prompt (see `reports.ts`): only AIR and a
+      // client that advertised `session.promptSuggestions` get it, so no
+      // other client's session spends a request on it.
+      // Before the client's options: `promptSuggestions: false` turns it off.
+      ...promptSuggestionOptions(this.promptSuggestions),
+      // Before the client's options: its own `mcpServersDelivery` and
+      // `settingsDelivery` win.
+      ...cliDelivery(client?.extraArgs),
+      ...client,
+      // The checkpoints that AIR's file-change reports read (see
+      // `file-changes.ts`), only for a client that declared them, as on v1.
+      ...(this.air.fileChangeReport ? { enableFileCheckpointing: true } : {}),
+      // Claude Code applies the env of settings.json after the process env:
+      // the route goes into the programmatic settings too.
+      ...(routing.settings
+        ? {
+            settings: {
+              ...configured,
+              ...routing.settings,
+              env: { ...configured?.env, ...routing.settings.env },
+            },
+          }
+        : configured && { settings: configured }),
+      cwd: request.cwd,
+      additionalDirectories,
+      includePartialMessages: true,
+      // A subagent's text, for its own session's stream (see `tasks.ts`).
+      forwardSubagentText: true,
+      mcpServers,
+      permissionMode: mode,
+      allowDangerouslySkipPermissions: allowBypass,
+      canUseTool: denyingStoppedWork(session, session.elicitations.canUseTool(canUseTool(session))),
+      // MCP elicitations and the refusal fallback, for the modes the client
+      // renders. Without forms, AskUserQuestion is disallowed (below).
+      ...elicitationOptions,
+      pathToClaudeCodeExecutable,
+      // Echoes each prompt that Claude Code takes in (see `V2Session`).
+      extraArgs: { ...client?.extraArgs, "replay-user-messages": "" },
+      disallowedTools: [
+        ...(client?.disallowedTools ?? []),
+        ...(elicitationOptions.disallowedTools ?? []),
+      ],
+      tools:
+        client?.tools ??
+        (params._meta?.disableBuiltInTools === true
+          ? []
+          : { type: "preset", preset: "claude_code" }),
+      hooks: withClientHooks(client?.hooks, {
+        // A subagent's `cwd` (such as its worktree) and configuration, from its hooks.
+        SubagentStart: [subagent.SubagentStart],
+        SubagentStop: [subagent.SubagentStop],
+        PostToolUseFailure: [
+          subagent.PostToolUseFailure,
+          ...(mcpToolUse ? [mcpToolUse.PostToolUseFailure] : []),
+        ],
+        // An Edit or Write shows its exact patch before it runs. The tool use
+        // of an `acp` server's tool is recorded for the `mcp/message` requests
+        // that it sends.
+        PreToolUse: [
+          subagent.PreToolUse,
+          fileChangePreviewHook(session, this.logger),
+          ...(mcpToolUse ? [mcpToolUse.PreToolUse] : []),
+        ],
+        PostToolUse: [
+          subagent.PostToolUse,
+          ...(mcpToolUse ? [mcpToolUse.PostToolUse] : []),
+          {
+            hooks: [
+              createPostToolUseHook({ onEnterPlanMode: async () => session.modeChanged("plan") }),
+            ],
+          },
+        ],
+        PostModelSwitch: [
+          subagent.PostModelSwitch,
+          modelSwitchHook((model) => session.modelSwitched(model)),
+        ],
+        ...reportHooks(session),
+      }),
+      env: {
+        ...process.env,
+        ...client?.env,
+        // The gateway login or the provider (see `auth.ts`).
+        ...routing.env,
+        // `session_state_changed`, which is the session's state.
+        CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: "1",
+        ...STARTUP_FAILURE_RESULTS_ENV,
+      },
+      ...(resume !== undefined ? { resume } : { sessionId }),
+      ...(forkTurnId !== undefined ? { forkSession: true, sessionId } : {}),
+      ...(resumeSessionAt !== undefined ? { resumeSessionAt } : {}),
+      ...(persist ? {} : { persistSession: false }),
+    };
+    let q: Query;
+    try {
+      q = query({ prompt: input, options });
+    } catch (error) {
+      // The SDK refuses options that it cannot send to Claude Code, e.g. a
+      // client's hook matcher without `hooks`: "hooks.PreToolUse[0].hooks must
+      // be an array of callbacks".
+      settings.dispose();
+      throw error;
+    }
+    let initialization;
+    try {
+      initialization = await q.initializationResult();
+    } catch (error) {
+      q.close();
+      settings.dispose();
+      if (
+        resume !== undefined &&
+        error instanceof Error &&
+        error.message.includes("No conversation found with session ID")
+      ) {
+        throw RequestError.sessionNotFound(resume);
+      }
+      throw startupFailureError(error) ?? error;
+    }
+    if (routing.settings) {
+      // Before a request of the session reaches the provider.
+      try {
+        await applyProviderRoute(q, routing.settings);
+      } catch (error) {
+        q.close();
+        settings.dispose();
+        throw error;
+      }
+    }
+    // From here on the settings include the policy Claude Code applies, which
+    // the host resolver can miss (see `followCliPolicy`). The bypass flag stays
+    // as it was decided before the query started. The mode is decided again:
+    // `SessionConfig.start` sets it on the query below.
+    const cliSettings = await followQueryPolicy(q, settings, this.logger);
+    const startMode = startModeUnderPolicy(
+      { allowBypass, allowAuto, mode, builtInDefault },
+      { resumed: resumed?.permissionMode },
+      { atStart: spawnSettings, withPolicy: settings.getSettings() },
+      this.logger,
+    );
+    authStarted(sessionId, initialization.account);
+    try {
+      this.guard.sessionStarted(sessionId, initialization.account, settings.getApiKeyHelper());
+    } catch (error) {
+      q.close();
+      settings.dispose();
+      throw error;
+    }
+    // For the description of a child's agent type in its configuration.
+    session.tasks.configs.configureAgents(customAgents(initialization.agents ?? []));
+    // Read again for every query, so a restart's new query starts it too,
+    // unless the user turned it off (`restarts.ts` carries that over).
+    session.setRemoteControlAtStartup(startsWithRemoteControl(initialization));
+    let models;
+    try {
+      models = await sessionModels(
+        q,
+        initialization.models,
+        settings,
+        routing.models,
+        routing.narrowsModels,
+        resumed,
+        sessionId,
+        this.logger,
+        configured,
+        cliSettings,
+      );
+    } catch (error) {
+      // Claude Code refused a fresh session's model pin.
+      q.close();
+      settings.dispose();
+      throw error;
+    }
+    // A failed sync of the mode is logged (`SessionModeManager.initialize`),
+    // and a failed read of the agents or of ultracode leaves them out. Only
+    // the effort that `recommendedValue` sets, and settings files that Claude
+    // Code skipped, can fail the start.
+    let config;
+    try {
+      config = await SessionConfig.start(
+        sessionId,
+        q,
+        { ...startMode, startedIn: mode },
+        models.models,
+        models.modelInfos,
+        models.currentModelInfo,
+        {
+          fastMode: {
+            state: initialization.fast_mode_state,
+            disabledReason: initialization.fast_mode_disabled_reason,
+          },
+          client,
+          effortSettings: () => mergeEffortSettings(settings.getSettings(), configured),
+          recommendedValue: this.air.recommendedValue,
+          airClient: this.air.client,
+          narrowsModels: routing.narrowsModels,
+        },
+        (notification) => session.output.emitV1([notification]),
+        this.logger,
+      );
+    } catch (error) {
+      q.close();
+      settings.dispose();
+      // A live session under this id keeps its entries.
+      if (!this.sessions.has(sessionId)) {
+        this.auth.sessionEnded(sessionId);
+        this.guard.sessionEnded(sessionId);
+      }
+      throw error;
+    }
+    return {
+      session,
+      query: q,
+      config,
+      models,
+      settings,
+      configured,
+      env: options.env ?? {},
+      request,
+      mcpServers,
+      unservedMcpServers: served.unserved,
+      mcpServersRefused,
+      routeGeneration,
+    };
   }
 }
 
-/** The message update of each message chunk. */
-const MESSAGE_OF_CHUNK = new Map<string, "user_message" | "agent_message" | "agent_thought">([
-  ["user_message_chunk", "user_message"],
-  ["agent_message_chunk", "agent_message"],
-  ["agent_thought_chunk", "agent_thought"],
-]);
-
-function emptyMessage(
-  kind: "user_message" | "agent_message" | "agent_thought",
-  messageId: string,
-): v2.SessionUpdate {
-  const message = { messageId, content: [] };
-  switch (kind) {
-    case "user_message":
-      return { ...message, sessionUpdate: kind };
-    case "agent_message":
-      return { ...message, sessionUpdate: kind };
-    default:
-      return { ...message, sessionUpdate: kind };
+/**
+ * The setup request in v1 form, once it is valid: the MCP transports that
+ * `V2_SESSION_CAPABILITIES` lists, a `systemPrompt` that the session can apply
+ * (`clientSystemPrompt`), an absolute `cwd` that is a directory, and
+ * absolute additional directories. Every setup path calls it before it acts,
+ * so an invalid request creates, resumes or forks nothing.
+ */
+async function validatedSetup(
+  params: v2.NewSessionRequest | v2.ResumeSessionRequest | v2.ForkSessionRequest,
+) {
+  const request = v1NewSessionRequest({ ...params, mcpServers: params.mcpServers ?? [] });
+  clientSystemPrompt(request.systemPrompt);
+  const { cwd } = request;
+  if (!path.isAbsolute(cwd)) {
+    throw RequestError.invalidParams({ cwd }, `cwd must be an absolute path, not ${cwd}`);
   }
+  const stat = await fs.stat(cwd).catch(() => undefined);
+  if (!stat?.isDirectory()) {
+    throw RequestError.invalidParams({ cwd }, `cwd is not a directory: ${cwd}`);
+  }
+  for (const directory of request.additionalDirectories ?? []) {
+    if (!path.isAbsolute(directory)) {
+      throw RequestError.invalidParams(
+        { additionalDirectories: request.additionalDirectories },
+        `Additional directories must be absolute paths, not ${directory}`,
+      );
+    }
+  }
+  return request;
 }
 
-function isExtensionMethod(method: string): method is v2.ExtensionMethod {
-  return method.startsWith("_");
+/**
+ * The uuids of the user messages in the stored history of the session
+ * `sessionId`, as a replay reads it: the messages before each compaction too.
+ */
+async function storedPromptIds(sessionId: string, cwd: string, logger: Logger): Promise<string[]> {
+  const messages = await readHistoryAcrossCompactions(
+    sessionId,
+    await cutAtRewindPoint(sessionId, await getSessionMessages(sessionId, { dir: cwd }), logger),
+    logger,
+    cwd,
+  );
+  return messages.flatMap((message) =>
+    message.type === "user" && message.uuid ? [message.uuid] : [],
+  );
+}
+
+/** A request of the active `session` names its `cwd`, as `session/resume` must. */
+function assertCwdOf(session: V2Session, cwd: string, action: string): void {
+  if (cwd === session.cwd) return;
+  throw RequestError.invalidParams(
+    { cwd },
+    `Session ${session.sessionId} works in ${session.cwd}: ${action} with that cwd`,
+  );
+}
+
+function sameDirectories(left: readonly string[], right: readonly string[]): boolean {
+  const normalize = (directories: readonly string[]) =>
+    [...new Set(directories.map((directory) => path.resolve(directory)))].sort().join("\n");
+  return normalize(left) === normalize(right);
+}
+
+function listOffset(cursor: string | null | undefined): number {
+  if (cursor == null) return 0;
+  const match = /^offset:(\d+)$/.exec(cursor);
+  if (!match)
+    throw RequestError.invalidParams({ cursor }, `Unknown session/list cursor: ${cursor}`);
+  return Number(match[1]);
 }

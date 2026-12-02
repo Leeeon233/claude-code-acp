@@ -1,9 +1,12 @@
 import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
 import {
+  closeSync,
+  fstatSync,
+  futimesSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   rmSync,
-  statSync,
   symlinkSync,
   utimesSync,
   writeFileSync,
@@ -22,14 +25,14 @@ import {
   BetaBashCodeExecutionResultBlock,
   BetaBashCodeExecutionToolResultBlockParam,
 } from "@anthropic-ai/sdk/resources/beta.mjs";
-import { AcpClient, toAcpNotifications, ToolUseCache, Logger } from "../acp-agent.js";
+import { AcpClient } from "../acp-client.js";
+import { toAcpNotifications, ToolUseCache } from "../sdk-to-acp.js";
+import { Logger } from "../logger.js";
 import {
-  toolUpdateFromToolResult,
   createPostToolUseHook,
   createTaskHook,
   clearHookCallbacks,
   registerHookCallback,
-  toolInfoFromToolUse,
   planEntries,
   applyTaskCreate,
   applyTaskList,
@@ -41,6 +44,7 @@ import {
 } from "../tools.js";
 import { ClientCapabilities as ToolCallCapabilities } from "../tool-calls/client-capabilities.js";
 import { AcpToolCallRenderer } from "../tool-calls/renderer.js";
+import { toolInfoFromToolUse, toolUpdateFromToolResult } from "./tool-render.js";
 
 /** An AIR client: it gets the ACP tool call contract (`docs/air-extensions.md`). */
 const AIR_CLIENT: ClientCapabilities = {
@@ -2497,6 +2501,25 @@ describe("toolInfoFromToolUse - Write input aliases", () => {
   });
 });
 
+// The input is what the model wrote. Claude Code rejects a field of the wrong
+// type when it runs the tool, after the adapter reported the tool use.
+describe("toolInfoFromToolUse - an input field of the wrong type", () => {
+  it.each([
+    ["Read", { file_path: 12345 }, "Read File", toolInfoFromToolUse],
+    ["Edit", { file_path: 12345, old_string: "a", new_string: "b" }, "Edit", toolInfoFromToolUse],
+    // Only an AIR client gets the notebook's path.
+    ["NotebookEdit", { notebook_path: 12345, new_source: "x" }, "Edit notebook", airToolInfo],
+    ["Glob", { path: 12345, pattern: "*.ts" }, "Find `*.ts`", toolInfoFromToolUse],
+    ["Bash", { command: 12345 }, "Terminal", toolInfoFromToolUse],
+  ])("reports %s %j as %j, without a location or a diff", (name, input, title, toolInfo) => {
+    const info = toolInfo({ name, id: "toolu_wrong_type", input }, false, "/repo");
+
+    expect(info.title).toBe(title);
+    expect(info.locations ?? []).toEqual([]);
+    expect(info.content).not.toContainEqual(expect.objectContaining({ type: "diff" }));
+  });
+});
+
 describe("toolInfoFromToolUse - undefined input regression", () => {
   it("Read with undefined input should not throw", () => {
     const toolUse = { name: "Read", id: "toolu_read_undef", input: undefined };
@@ -4901,16 +4924,21 @@ describe("Skill tool rendering", () => {
 
     it("picks up a rewrite that restored the modification time of the file", () => {
       const file = writeSkill(".claude/skills/commits", "commits");
-      const stamp = new Date(Math.floor(Date.now() / 1000) * 1000);
-      utimesSync(file, stamp, stamp);
-      const before = statSync(file).mtimeMs;
-      expect(skillMeta("renamed", root).path).toBeUndefined();
-      // The rename keeps the length of the file, so only the inode change time tells the two apart.
-      writeFileSync(file, "---\nname: renamed\n---\n# skill\n");
-      // `git checkout`, `cp -p`, and a filesystem of one-second time resolution all leave the same trace.
-      utimesSync(file, stamp, stamp);
-      expect(statSync(file).mtimeMs).toBe(before);
-      expect(skillMeta("renamed", root).path).toBe(file);
+      const fd = openSync(file, "r+");
+      try {
+        const stamp = new Date(Math.floor(Date.now() / 1000) * 1000);
+        futimesSync(fd, stamp, stamp);
+        const { mtimeMs, size } = fstatSync(fd);
+        expect(skillMeta("renamed", root).path).toBeUndefined();
+
+        // With the same size and mtime, only ctime can invalidate the cached name.
+        writeFileSync(fd, "---\nname: renamed\n---\n# skill\n");
+        futimesSync(fd, stamp, stamp);
+        expect(fstatSync(fd)).toMatchObject({ mtimeMs, size });
+        expect(skillMeta("renamed", root).path).toBe(file);
+      } finally {
+        closeSync(fd);
+      }
     });
 
     it("resolves a user-level skill by its declared name", () => {

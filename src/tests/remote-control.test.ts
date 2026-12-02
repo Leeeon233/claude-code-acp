@@ -1,270 +1,151 @@
-import { describe, it, expect, vi } from "vitest";
-import { ClaudeAcpAgent, type AcpClient } from "../acp-agent.js";
-import { mockSessionState } from "./session-doubles.js";
+import { describe, expect, it, vi } from "vitest";
+import type { Query } from "@anthropic-ai/claude-agent-sdk";
+import {
+  RemoteControlAtStartup,
+  type RemoteControlCommand,
+  startsWithRemoteControl,
+} from "../remote-control.js";
 
-/** A stream that stays open, like the real one: a consumer that reaches its end
- *  closes the session. */
-async function* openStream(): AsyncGenerator<never> {
-  await new Promise<never>(() => {});
-  yield* [];
+type EnableRemoteControl = (enabled: boolean) => Promise<{ session_url?: string }>;
+
+/** A session for `RemoteControlAtStartup.connect` whose query serves
+ *  `enableRemoteControl` when it is given. */
+function startupSession(
+  enableRemoteControl: EnableRemoteControl | undefined,
+  { working = false, closed = false } = {},
+) {
+  const query = (enableRemoteControl ? { enableRemoteControl } : {}) as unknown as Query;
+  return {
+    sessionId: "session-1",
+    logger: { log: vi.fn(), error: vi.fn() },
+    query: () => (closed ? undefined : query),
+    working: () => working,
+  };
 }
 
-function createAgent(query: Record<string, unknown>, sessionOverrides: Record<string, any> = {}) {
-  const sessionUpdate = vi.fn(async () => {});
-  const client = { sessionUpdate } as unknown as AcpClient;
-  const agent = new ClaudeAcpAgent(client, { log: () => {}, error: () => {} });
-  agent.sessions["session-1"] = mockSessionState({
-    query: Object.assign(openStream(), { supportedCommands: async () => [] }, query),
-    ...sessionOverrides,
+const connects = () => vi.fn(async () => ({ session_url: "https://claude.ai/code/session_123" }));
+
+describe("startsWithRemoteControl", () => {
+  /** The Remote Control fields of the `initialize` result of Claude Code
+   *  2.1.303 with `remoteControlAtStartup: true` in the user settings. */
+  const reported = {
+    remote_control_auto_enable: true,
+    remote_control_auto_connect_default: false,
+    remote_control_available: true,
+    remote_control_auto_on_by_default: false,
+  };
+
+  it.each([
+    [true, "asks for it", reported],
+    [
+      false,
+      "does not ask for it",
+      { ...reported, remote_control_auto_enable: false, remote_control_auto_on_by_default: true },
+    ],
+    [false, "predates the field", {}],
+  ])("is %s when Claude Code %s", (expected, _case, fields) => {
+    expect(startsWithRemoteControl({ models: [], ...fields } as any)).toBe(expected);
   });
-  return { agent, sessionUpdate };
-}
-
-const prompt = (text: string) => ({
-  sessionId: "session-1",
-  prompt: [{ type: "text" as const, text }],
 });
 
-const messageText = (sessionUpdate: ReturnType<typeof createAgent>["sessionUpdate"]) =>
-  (sessionUpdate.mock.calls as any[][]).at(-1)?.[0].update.content.text;
+describe("RemoteControlAtStartup", () => {
+  it.each([
+    [
+      { session_url: "https://claude.ai/code/session_123" },
+      "Continue this session from claude.ai/code or the Claude mobile app: https://claude.ai/code/session_123\nRun /remote-control off to disconnect.",
+    ],
+    [{}, "Claude Code did not return a session URL.\nRun /remote-control off to disconnect."],
+  ])("connects once and resolves a notice of %j", async (result, description) => {
+    const enableRemoteControl = vi.fn(async () => result);
+    const session = startupSession(enableRemoteControl);
+    const startup = new RemoteControlAtStartup(true);
 
-describe("/remote-control", () => {
-  it("starts Remote Control and reports the URL", async () => {
-    const enableRemoteControl = vi.fn(async () => ({
-      session_url: "https://claude.ai/code/session_123",
-    }));
-    const { agent, sessionUpdate } = createAgent({ enableRemoteControl });
+    const notice = await startup.connect(session);
+    const again = startup.connect(session);
 
-    const response = await agent.prompt(prompt("/remote-control"));
-
-    expect(response.stopReason).toBe("end_turn");
-    expect(enableRemoteControl).toHaveBeenCalledWith(true, undefined);
-    expect(messageText(sessionUpdate)).toContain("https://claude.ai/code/session_123");
+    expect(notice).toEqual({ severity: "info", title: "Remote Control connected", description });
+    expect(again).toBeUndefined();
+    expect(enableRemoteControl).toHaveBeenCalledExactlyOnceWith(true);
   });
 
-  it("passes the argument as the session name", async () => {
-    const enableRemoteControl = vi.fn(async () => ({ session_url: "https://claude.ai/code/s" }));
-    const { agent } = createAgent({ enableRemoteControl });
+  it("resolves a refusal as a warning", async () => {
+    const session = startupSession(async () => {
+      throw new Error("Remote Control is disabled by policy");
+    });
 
-    await agent.prompt(prompt("/remote-control My laptop session"));
+    const notice = await new RemoteControlAtStartup(true).connect(session);
 
-    expect(enableRemoteControl).toHaveBeenCalledWith(true, "My laptop session");
-  });
-
-  it("reconnects and renames on every run instead of toggling", async () => {
-    const enableRemoteControl = vi.fn(async () => ({ session_url: "https://claude.ai/code/s" }));
-    const { agent } = createAgent({ enableRemoteControl });
-
-    await agent.prompt(prompt("/remote-control"));
-    await agent.prompt(prompt("/remote-control new-name"));
-
-    expect(enableRemoteControl).toHaveBeenNthCalledWith(1, true, undefined);
-    expect(enableRemoteControl).toHaveBeenNthCalledWith(2, true, "new-name");
-  });
-
-  it("disconnects with `off`", async () => {
-    const enableRemoteControl = vi.fn(async () => ({}));
-    const { agent, sessionUpdate } = createAgent({ enableRemoteControl });
-
-    const response = await agent.prompt(prompt("/remote-control off"));
-
-    expect(response.stopReason).toBe("end_turn");
-    expect(enableRemoteControl).toHaveBeenCalledExactlyOnceWith(false);
-    expect(messageText(sessionUpdate)).toContain("Remote Control is off");
+    expect(notice).toEqual({
+      severity: "warning",
+      title: "Could not start Remote Control",
+      description: "Remote Control is disabled by policy",
+    });
+    expect(session.logger.error).toHaveBeenCalledExactlyOnceWith(
+      "Failed to enable Remote Control: Error: Remote Control is disabled by policy",
+    );
   });
 
   it.each([
-    ["/remote-control", "Could not start Remote Control"],
-    ["/remote-control off", "Could not stop Remote Control"],
-  ])("reports the failure of %s to the user", async (command, expected) => {
-    const enableRemoteControl = vi.fn(async () => {
-      throw new Error("Remote Control is disabled by policy");
-    });
-    const { agent, sessionUpdate } = createAgent({ enableRemoteControl });
+    ["Claude Code did not ask for it", false, { supported: true, closed: false }],
+    ["the query has no Remote Control", true, { supported: false, closed: false }],
+    ["the query is closed", true, { supported: true, closed: true }],
+  ])("starts nothing when %s", (_case, asked, { supported, closed }) => {
+    const enableRemoteControl = connects();
+    const session = startupSession(supported ? enableRemoteControl : undefined, { closed });
 
-    const response = await agent.prompt(prompt(command));
+    const notice = new RemoteControlAtStartup(asked).connect(session);
 
-    expect(response.stopReason).toBe("end_turn");
-    expect(messageText(sessionUpdate)).toContain(expected);
-    expect(messageText(sessionUpdate)).toContain("Remote Control is disabled by policy");
+    expect(notice).toBeUndefined();
+    expect(enableRemoteControl).not.toHaveBeenCalled();
   });
 
-  it.each(["/remote-control", "/remote-control off"])(
-    "refuses %s while a turn is still running",
-    async (command) => {
-      const enableRemoteControl = vi.fn(async () => ({}));
-      const { agent, sessionUpdate } = createAgent(
-        { enableRemoteControl },
-        { turnQueue: [{ settled: false }] },
-      );
+  it("starts nothing while the session is busy, and says so in the log", () => {
+    const enableRemoteControl = connects();
+    const session = startupSession(enableRemoteControl, { working: true });
 
-      await expect(agent.prompt(prompt(command))).rejects.toThrow(/while Claude is working/);
+    const notice = new RemoteControlAtStartup(true).connect(session);
 
-      expect(enableRemoteControl).not.toHaveBeenCalled();
-      expect(sessionUpdate).not.toHaveBeenCalled();
+    expect(notice).toBeUndefined();
+    expect(enableRemoteControl).not.toHaveBeenCalled();
+    expect(session.logger.log).toHaveBeenCalledExactlyOnceWith(
+      "Session session-1 is busy, so Remote Control does not start with it. /remote-control starts it.",
+    );
+  });
+
+  it.each<[string, RemoteControlCommand[], number]>([
+    ["no /remote-control", [], 1],
+    ["/remote-control off", [{ action: "disconnect" }], 0],
+    [
+      "/remote-control off, then /remote-control",
+      [{ action: "disconnect" }, { action: "connect" }],
+      1,
+    ],
+  ])(
+    "after %s on the old query, a restart's query connects %i times",
+    async (_case, commands, calls) => {
+      const previous = new RemoteControlAtStartup(true);
+      commands.forEach((command) => previous.commandRan(command));
+      const enableRemoteControl = connects();
+      const restarted = new RemoteControlAtStartup(true);
+
+      restarted.restartedFrom(previous);
+      await restarted.connect(startupSession(enableRemoteControl));
+
+      expect(enableRemoteControl).toHaveBeenCalledTimes(calls);
     },
   );
 
-  it("refuses the command while Claude Code runs a cycle of its own", async () => {
-    const enableRemoteControl = vi.fn(async () => ({}));
-    const { agent, sessionUpdate } = createAgent({ enableRemoteControl });
-    (agent as any).startForeground("session-1", "autonomous-cycle");
+  it("keeps Remote Control off through a second restart", async () => {
+    const first = new RemoteControlAtStartup(true);
+    first.commandRan({ action: "disconnect" });
+    const second = new RemoteControlAtStartup(true);
+    second.restartedFrom(first);
+    const enableRemoteControl = connects();
+    const third = new RemoteControlAtStartup(true);
 
-    await expect(agent.prompt(prompt("/remote-control"))).rejects.toThrow(
-      /while Claude is working/,
-    );
-
-    expect(enableRemoteControl).not.toHaveBeenCalled();
-    expect(sessionUpdate).not.toHaveBeenCalled();
-  });
-
-  it("answers while only settled turns remain in the queue", async () => {
-    const enableRemoteControl = vi.fn(async () => ({ session_url: "https://claude.ai/code/s" }));
-    const { agent } = createAgent({ enableRemoteControl }, { turnQueue: [{ settled: true }] });
-
-    await agent.prompt(prompt("/remote-control"));
-
-    expect(enableRemoteControl).toHaveBeenCalledOnce();
-  });
-
-  it.each([
-    ["/rc", []],
-    ["/remote-control", [{ name: "remote-control", description: "", argumentHint: "" }]],
-  ])("leaves %s to Claude Code", async (command, advertised) => {
-    const enableRemoteControl = vi.fn(async () => ({}));
-    const push = vi.fn();
-    async function* noMessages() {}
-    const { agent } = createAgent(
-      Object.assign(noMessages(), {
-        enableRemoteControl,
-        supportedCommands: async () => advertised,
-      }) as any,
-      { input: { push } },
-    );
-
-    await agent.startTurn(prompt(command), {
-      inserted() {},
-      ended() {},
-      failed() {},
-    });
+    third.restartedFrom(second);
+    await third.connect(startupSession(enableRemoteControl));
 
     expect(enableRemoteControl).not.toHaveBeenCalled();
-    expect(push).toHaveBeenCalledOnce();
-  });
-
-  it("handles the command when Claude Code lists it as terminal-only", async () => {
-    const enableRemoteControl = vi.fn(async () => ({ session_url: "https://claude.ai/code/s" }));
-    const supportedCommands = async () => [
-      { name: "remote-control", description: "", argumentHint: "" },
-    ];
-    const { agent, sessionUpdate } = createAgent(
-      { enableRemoteControl, supportedCommands },
-      { terminalSlashCommands: ["remote-control"] },
-    );
-
-    await agent.prompt(prompt("/remote-control"));
-    await (agent as any).sendAvailableCommandsUpdate("session-1");
-
-    expect(enableRemoteControl).toHaveBeenCalledOnce();
-    const advertised = (sessionUpdate.mock.calls as any[][])
-      .map(([notification]) => notification.update.availableCommands)
-      .find(Boolean);
-    expect(advertised.filter((command: any) => command.name === "remote-control")).toHaveLength(1);
-  });
-
-  describe("while the request is in flight", () => {
-    const events = { inserted() {}, ended() {}, failed() {} };
-
-    function pendingRequest() {
-      let finish!: (result: { session_url: string }) => void;
-      const enableRemoteControl = vi.fn(
-        () =>
-          new Promise<{ session_url: string }>((resolve) => {
-            finish = resolve;
-          }),
-      );
-      return { enableRemoteControl, finish: (result: { session_url: string }) => finish(result) };
-    }
-
-    function createPendingAgent() {
-      const request = pendingRequest();
-      const push = vi.fn();
-      const created = createAgent(
-        { enableRemoteControl: request.enableRemoteControl },
-        { input: { push } },
-      );
-      return { ...created, ...request, push };
-    }
-
-    it("holds a following prompt back until the reply is sent", async () => {
-      const { agent, sessionUpdate, enableRemoteControl, finish, push } = createPendingAgent();
-
-      const command = agent.startTurn(prompt("/remote-control"), events);
-      await vi.waitFor(() => expect(enableRemoteControl).toHaveBeenCalled());
-      const following = agent.startTurn(prompt("hello"), events);
-      await new Promise((resolve) => setTimeout(resolve, 20));
-
-      expect(push).not.toHaveBeenCalled();
-
-      finish({ session_url: "https://claude.ai/code/s" });
-      await Promise.all([command, following]);
-
-      expect(sessionUpdate).toHaveBeenCalledOnce();
-      expect(push).toHaveBeenCalledOnce();
-      expect(sessionUpdate.mock.invocationCallOrder[0]).toBeLessThan(
-        push.mock.invocationCallOrder[0],
-      );
-    });
-
-    it("refuses a second command", async () => {
-      const { agent, enableRemoteControl, finish } = createPendingAgent();
-
-      const command = agent.startTurn(prompt("/remote-control"), events);
-      await vi.waitFor(() => expect(enableRemoteControl).toHaveBeenCalled());
-
-      await expect(agent.startTurn(prompt("/remote-control off"), events)).rejects.toThrow(
-        /already being changed/,
-      );
-      expect(enableRemoteControl).toHaveBeenCalledOnce();
-
-      finish({ session_url: "https://claude.ai/code/s" });
-      await command;
-    });
-
-    it("lets prompts through again once the command is done", async () => {
-      const { agent, finish, enableRemoteControl, push } = createPendingAgent();
-
-      const command = agent.startTurn(prompt("/remote-control"), events);
-      await vi.waitFor(() => expect(enableRemoteControl).toHaveBeenCalled());
-      finish({ session_url: "https://claude.ai/code/s" });
-      await command;
-      await agent.startTurn(prompt("hello"), events);
-
-      expect(push).toHaveBeenCalledOnce();
-    });
-  });
-
-  it("starts reading the query stream so other clients' messages reach this one", async () => {
-    const { agent } = createAgent({
-      enableRemoteControl: vi.fn(async () => ({ session_url: "https://claude.ai/code/s" })),
-    });
-
-    await agent.prompt(prompt("/remote-control"));
-
-    expect(agent.sessions["session-1"].consumer).toBeDefined();
-  });
-
-  it("advertises the command only when the query supports it", async () => {
-    const supportedCommands = async () => [{ name: "compact", description: "", argumentHint: "" }];
-    const supported = createAgent({ enableRemoteControl: vi.fn(), supportedCommands });
-    const unsupported = createAgent({ supportedCommands });
-
-    await (supported.agent as any).sendAvailableCommandsUpdate("session-1");
-    await (unsupported.agent as any).sendAvailableCommandsUpdate("session-1");
-
-    const names = (update: ReturnType<typeof createAgent>["sessionUpdate"]) =>
-      (update.mock.calls as any[][])[0][0].update.availableCommands.map((c: any) => c.name);
-    expect(names(supported.sessionUpdate)).toContain("remote-control");
-    expect(names(unsupported.sessionUpdate)).not.toContain("remote-control");
   });
 });

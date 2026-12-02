@@ -142,6 +142,120 @@ describe("NativeSubagentRuntime lifecycle", () => {
     expect(legacy).toEqual([]);
     expect(events.every(isLodySubagentEvent)).toBe(true);
   });
+
+  it.each(["air", "rfd"] as const)(
+    "keeps a structured hand-back report without a child stream (%s)",
+    async (form) => {
+      const published: AcpSessionNotification[] = [];
+      const runtime = new NativeSubagentRuntime(
+        form,
+        "root",
+        sessionWith(child({ announced: true })),
+        async (update) => {
+          published.push(update);
+        },
+        { log: () => {} },
+      );
+      const message = {
+        type: "user",
+        uuid: "00000000-0000-0000-0000-000000000001",
+        session_id: "root",
+        parent_tool_use_id: null,
+        message: {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: "agent-tool",
+              content: "The report was delivered as a message.",
+            },
+          ],
+        },
+        tool_use_result: { status: "completed", handbackReport: { text: "The build passed." } },
+      } as Parameters<NativeSubagentRuntime["toolResult"]>[0];
+      await runtime.toolResult(message);
+      await runtime.toolResult(message);
+      const reports = published.filter(({ sessionId }) => sessionId === "child-1");
+      expect(reports).toHaveLength(1);
+      expect(reports[0]?.update).toMatchObject(
+        form === "air"
+          ? {
+              sessionUpdate: "agent_message_chunk",
+              messageId: "agent-tool:handback",
+              content: { type: "text", text: "The build passed." },
+            }
+          : {
+              sessionUpdate: "session_message",
+              content: [{ type: "text", text: "The build passed." }],
+            },
+      );
+    },
+  );
+
+  it.each(["air", "rfd"] as const)(
+    "publishes each hand-back and omits the duplicate launch report (%s)",
+    async (form) => {
+      const published: AcpSessionNotification[] = [];
+      const runtime = new NativeSubagentRuntime(
+        form,
+        "root",
+        sessionWith(child({ announced: true })),
+        async (update) => {
+          published.push(update);
+        },
+        { log: () => {} },
+      );
+      const reports = ["First report", "Second report"];
+      for (const [index, text] of reports.entries()) {
+        for (const status of ["pending", "completed"] as const) {
+          await runtime.route(
+            {
+              sessionId: "root",
+              update: {
+                sessionUpdate: status === "pending" ? "tool_call" : "tool_call_update",
+                toolCallId: `handback-${index}`,
+                status,
+                ...(status === "pending"
+                  ? { title: "SubagentHandback", rawInput: { message: text } }
+                  : {}),
+                _meta: {
+                  claudeCode: {
+                    parentToolUseId: "agent-tool",
+                    ...(status === "pending" ? { toolName: "SubagentHandback" } : {}),
+                  },
+                },
+              },
+            } as AcpSessionNotification,
+            async () => {},
+          );
+        }
+      }
+      await runtime.toolResult({
+        type: "user",
+        uuid: "00000000-0000-0000-0000-000000000001",
+        session_id: "root",
+        parent_tool_use_id: null,
+        message: {
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: "agent-tool", content: "Delivered" }],
+        },
+        tool_use_result: { status: "completed", handbackReport: { text: "Second report" } },
+      } as Parameters<NativeSubagentRuntime["toolResult"]>[0]);
+
+      expect(
+        published.filter(({ sessionId }) => sessionId === "child-1").map(({ update }) => update),
+      ).toEqual(
+        reports.map((text, index) =>
+          expect.objectContaining({
+            sessionUpdate: form === "air" ? "agent_message_chunk" : "session_message",
+            messageId: `handback-${index}`,
+            content: form === "air" ? { type: "text", text } : [{ type: "text", text }],
+          }),
+        ),
+      );
+    },
+  );
+
   it("publishes a raced spawn exactly once", async () => {
     const release = deferred();
     const published: AcpSessionNotification[] = [];
@@ -980,6 +1094,78 @@ describe("NativeSubagentRuntime in the RFD form", () => {
     }
   });
 
+  it("gives what is current of the children that work, each after its parent", async () => {
+    const published: AcpSessionNotification[] = [];
+    const runtime = new NativeSubagentRuntime(
+      "rfd",
+      "root",
+      { cwd: "/project" },
+      async (notification) => {
+        published.push(notification);
+      },
+      { log: () => {} },
+    );
+    const deliver = async (notification: AcpSessionNotification) => {
+      const routed = await runtime.route(notification, deliver);
+      if (routed) published.push(routed);
+    };
+    const start = async (taskId: string, parentLaunch?: string) => {
+      await deliver(launch(`launch-${taskId}`, { description: `Run ${taskId}` }, parentLaunch));
+      await runtime.taskStarted(
+        { taskId, toolUseId: `launch-${taskId}`, subagentType: "Explore" },
+        deliver,
+      );
+    };
+    await start("outer");
+    await start("inner", "launch-outer");
+    const worktree = "/project/.claude/worktrees/asking";
+    await runtime.reportCwd("asking", worktree);
+    await start("asking");
+    await start("ended");
+    await start("replayed");
+    // `outer` ends while its child works on, as the parent of a background child does.
+    await runtime.finishTask("outer", "completed", deliver, "launch-outer");
+    await runtime.finishTask("ended", "completed", deliver, "launch-ended");
+    await runtime.reportModel("launch-inner", "child-model", deliver);
+    const answer = Promise.withResolvers<string>();
+    const request = runtime.awaitingUser("asking", () => answer.promise);
+    await vi.waitFor(() => expect(runtime.liveWorkState("asking")).toBe("requires_action"));
+
+    const labels = (sessionId: string) => ({
+      sessionUpdate: "subagent_update",
+      sessionId,
+      title: `Run ${sessionId}`,
+      description: "Explore",
+    });
+    // `ended` does not work, and `replayed` is one that a load's replay reports.
+    expect(runtime.currentChildren((sessionId) => sessionId === "replayed")).toEqual([
+      // Nothing of `outer` is current: it is named for its child.
+      { sessionId: "root", update: labels("outer") },
+      {
+        sessionId: "outer",
+        update: { ...labels("inner"), capabilities: { cancel: {} }, state: { state: "running" } },
+      },
+      {
+        sessionId: "inner",
+        update: {
+          sessionUpdate: "config_option_update",
+          configOptions: [expect.objectContaining({ id: "model", currentValue: "child-model" })],
+        },
+      },
+      {
+        sessionId: "root",
+        update: {
+          ...labels("asking"),
+          cwd: worktree,
+          capabilities: { cancel: {} },
+          state: { state: "requires_action" },
+        },
+      },
+    ]);
+    answer.resolve("allow");
+    await request;
+  });
+
   it("buffers model observations until the child is announced", async () => {
     const published: AcpSessionNotification[] = [];
     const runtime = new NativeSubagentRuntime(
@@ -1043,10 +1229,11 @@ describe("NativeSubagentRuntime in the RFD form", () => {
       update.sessionUpdate === "config_option_update" ? [update.configOptions] : [],
     );
     expect(configs).toHaveLength(4);
+    // The effort and the mode came first: a child's list has the root's order.
     expect(configs.at(-1)?.map((option) => [option.id, option.currentValue])).toEqual([
-      ["mode", "plan"],
       ["model", "fallback-model"],
       ["effort", "low"],
+      ["mode", "plan"],
     ]);
     expect(
       configs.at(-1)?.every((option) => option.type === "select" && option.options.length === 1),
@@ -2028,6 +2215,267 @@ describe("NativeSubagentRuntime in the RFD form", () => {
     });
   });
 
+  describe("a forked skill", () => {
+    /** The `parent_tool_use_id` of every message of a typed `/code-review`. */
+    const FORKED = "forked-command-code-review";
+    /** The `task_started` of a typed `/code-review`: no tool call launched it. */
+    const typed = {
+      taskId: "fork-1",
+      subagentType: "general-purpose",
+      description: "/code-review",
+      prompt: "Review the diff",
+    };
+    const forkMessage = (agentId: string) => ({
+      type: "assistant",
+      parent_tool_use_id: FORKED,
+      agent_id: agentId,
+    });
+    const rootMessage = { type: "assistant", parent_tool_use_id: null };
+    const skillCall = (toolCallId: string, parentToolUseId?: string): AcpSessionNotification =>
+      ({
+        sessionId: "root",
+        update: {
+          sessionUpdate: "tool_call",
+          toolCallId,
+          title: "Load skill: code-review",
+          status: "pending",
+          rawInput: { skill: "code-review" },
+          _meta: {
+            claudeCode: { toolName: "Skill", ...(parentToolUseId ? { parentToolUseId } : {}) },
+          },
+        },
+      }) as AcpSessionNotification;
+
+    /** A runtime, the updates it sends in order, and the deliver function of
+     *  the agent, which sends what the runtime routes (as `sendUpdate` does). */
+    function setup(form: "rfd" | "air" = "rfd") {
+      const sent: AcpSessionNotification[] = [];
+      const runtime: NativeSubagentRuntime = new NativeSubagentRuntime(
+        form,
+        "root",
+        {},
+        async (notification) => {
+          sent.push(notification);
+        },
+        { log: () => {} },
+      );
+      const deliver = async (notification: AcpSessionNotification): Promise<void> => {
+        const routed = await runtime.route(notification, deliver);
+        if (routed) sent.push(routed);
+      };
+      return { runtime, sent, deliver };
+    }
+    /** The child's text and its ends, in order, as "<session> <what>". */
+    const story = (sent: AcpSessionNotification[]) =>
+      sent.flatMap(({ sessionId, update }) =>
+        update.sessionUpdate === "agent_message_chunk"
+          ? [`${sessionId} text`]
+          : update.sessionUpdate === "subagent_state_update"
+            ? [`${update.subagentSessionId} ${update.state}`]
+            : update.sessionUpdate === "subagent_update" && update.state?.state === "idle"
+              ? [`${update.sessionId} idle ${update.state.stopReason}`]
+              : [],
+      );
+    const announcements = (sent: AcpSessionNotification[]) =>
+      sent.flatMap(({ sessionId, update }) =>
+        update.sessionUpdate === "subagent_update" && update.title !== undefined
+          ? [[sessionId, update.sessionId]]
+          : [],
+      );
+
+    it("that the user typed gets the updates of its messages by their agent id, for each run", async () => {
+      const { runtime, sent, deliver } = setup();
+      for (const taskId of ["fork-1", "fork-2"]) {
+        await runtime.taskStarted({ ...typed, taskId }, deliver);
+        await runtime.messageCame(forkMessage(taskId), deliver);
+        await deliver(output(FORKED));
+      }
+
+      expect(story(sent)).toEqual(["fork-1 text", "fork-2 text"]);
+    });
+
+    it.each([
+      ["rfd", "fork-1 idle end_turn"],
+      ["air", "fork-1 completed"],
+    ] as const)(
+      "that the user typed ends after its messages, which come after its task's end (%s)",
+      async (form, end) => {
+        const { runtime, sent, deliver } = setup(form);
+        await runtime.taskStarted(typed, deliver);
+        await runtime.finishTask("fork-1", "completed", deliver, undefined, { foreground: true });
+        // A second report of the end, and the turn's `init`, end no wait.
+        await runtime.finishTask("fork-1", "completed", deliver);
+        await runtime.messageCame({ type: "system", subtype: "init" }, deliver);
+        // Neither does a message of the root before the child's.
+        await runtime.messageCame(rootMessage, deliver);
+        expect(story(sent)).toEqual([]);
+
+        await runtime.messageCame(forkMessage("fork-1"), deliver);
+        await deliver(output(FORKED));
+        // Nor a message of a subagent that the skill launched, which Claude
+        // Code holds along with the skill's own.
+        await runtime.messageCame(
+          { type: "assistant", parent_tool_use_id: "toolu_nested", agent_id: "nested-1" },
+          deliver,
+        );
+        await runtime.messageCame(forkMessage("fork-1"), deliver);
+        await deliver(output(FORKED));
+        expect(story(sent)).toEqual(["fork-1 text", "fork-1 text"]);
+
+        await runtime.messageCame(rootMessage, deliver);
+        expect(story(sent)).toEqual(["fork-1 text", "fork-1 text", end]);
+      },
+    );
+
+    it("that the user typed also waits when some of its messages came before its task's end", async () => {
+      const { runtime, sent, deliver } = setup();
+      await runtime.taskStarted(typed, deliver);
+      // Claude Code wrote an `init` while the command ran: the messages so far came.
+      await runtime.messageCame(forkMessage("fork-1"), deliver);
+      await deliver(output(FORKED));
+      await runtime.finishTask("fork-1", "completed", deliver, undefined, { foreground: true });
+      await runtime.messageCame(forkMessage("fork-1"), deliver);
+      await deliver(output(FORKED));
+      expect(story(sent)).toEqual(["fork-1 text", "fork-1 text"]);
+
+      await runtime.messageCame(rootMessage, deliver);
+      expect(story(sent)).toEqual(["fork-1 text", "fork-1 text", "fork-1 idle end_turn"]);
+    });
+
+    it("reports a failure's text that only a second report of the waiting end gives", async () => {
+      const { runtime, sent, deliver } = setup();
+      await runtime.taskStarted(typed, deliver);
+      await runtime.finishTask("fork-1", "failed", deliver, undefined, { foreground: true });
+      await runtime.finishTask("fork-1", "failed", deliver, undefined, { error: "boom" });
+      await runtime.messageCame({ type: "result" }, deliver);
+
+      expect(sent.at(-1)?.update).toMatchObject({
+        sessionUpdate: "subagent_update",
+        state: { state: "idle", stopReason: "error", error: { message: "boom" } },
+      });
+    });
+
+    it.each([
+      [
+        "at the turn's result",
+        (runtime: NativeSubagentRuntime) => runtime.messageCame({ type: "result" }, async () => {}),
+      ],
+      [
+        "at Claude Code's idle",
+        (runtime: NativeSubagentRuntime) =>
+          runtime.messageCame(
+            { type: "system", subtype: "session_state_changed", state: "idle" },
+            async () => {},
+          ),
+      ],
+      [
+        "with the stream",
+        (runtime: NativeSubagentRuntime) => runtime.finishAll("completed", async () => {}),
+      ],
+    ])(
+      "that the user typed ends %s, as its task ended, when no message of it comes",
+      async (_, end) => {
+        const { runtime, sent, deliver } = setup();
+        await runtime.taskStarted(typed, deliver);
+        await runtime.finishTask("fork-1", "stopped", deliver, undefined, { foreground: true });
+        expect(story(sent)).toEqual([]);
+
+        await end(runtime);
+
+        expect(story(sent)).toEqual(["fork-1 idle cancelled"]);
+      },
+    );
+
+    it("ends with its task when it runs in the background", async () => {
+      const { runtime, sent, deliver } = setup();
+      await runtime.taskStarted(typed, deliver);
+
+      await runtime.finishTask("fork-1", "completed", deliver, undefined, { foreground: false });
+
+      expect(story(sent)).toEqual(["fork-1 idle end_turn"]);
+    });
+
+    it("that Claude called is announced on the root, with the Skill call shown and the prompt as its message only", async () => {
+      const { runtime, sent, deliver } = setup();
+      await deliver(skillCall("skill-1"));
+      await runtime.taskStarted({ ...typed, toolUseId: "skill-1", launchTool: "Skill" }, deliver);
+      await deliver(output("skill-1"));
+
+      expect(sent.map(({ sessionId, update }) => [sessionId, update.sessionUpdate])).toEqual([
+        ["root", "tool_call"],
+        ["root", "subagent_update"],
+        ["fork-1", "session_message"],
+        ["fork-1", "agent_message_chunk"],
+      ]);
+      expect(sent[2]?.update).toEqual({
+        sessionUpdate: "session_message",
+        messageId: "skill-1",
+        senderSessionId: "root",
+        recipientSessionId: "fork-1",
+        content: [{ type: "text", text: "Review the diff" }],
+      });
+    });
+
+    it("references the child from the Skill call that launched it", async () => {
+      const { runtime, sent, deliver } = setup();
+      await deliver(skillCall("skill-1"));
+      await runtime.taskStarted({ ...typed, toolUseId: "skill-1", launchTool: "Skill" }, deliver);
+      const failure = [{ type: "content", content: { type: "text", text: "The skill failed" } }];
+      await deliver({
+        sessionId: "root",
+        update: {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "skill-1",
+          status: "failed",
+          content: failure,
+          _meta: { claudeCode: { toolName: "Skill" } },
+        },
+      } as AcpSessionNotification);
+
+      expect(sent.at(-1)).toMatchObject({
+        sessionId: "root",
+        update: { content: [...failure, { type: "session", sessionId: "fork-1" }] },
+      });
+    });
+
+    it("that a subagent called is announced on that subagent's session, once it is announced", async () => {
+      const { runtime, sent, deliver } = setup();
+      const nested = { ...typed, launchTool: "Skill", parentTaskId: "worker-1" };
+      // worker-1 is known, but its launch frame has not come: not announced.
+      await runtime.taskStarted(
+        { taskId: "worker-1", toolUseId: "launch-1", subagentType: "Explore" },
+        deliver,
+      );
+      await runtime.taskStarted({ ...nested, taskId: "fork-0", toolUseId: "skill-0" }, deliver);
+      expect(announcements(sent)).toEqual([]);
+
+      await deliver(launch("launch-1", { description: "Fix the build" }));
+      await deliver(skillCall("skill-1", "launch-1"));
+      await runtime.taskStarted({ ...nested, toolUseId: "skill-1" }, deliver);
+
+      expect(announcements(sent)).toEqual([
+        ["root", "worker-1"],
+        ["worker-1", "fork-1"],
+      ]);
+    });
+
+    it("keeps an agent that a SendMessage call resumed and the history cannot place unexposed", async () => {
+      const { runtime, sent, deliver } = setup();
+      // The call's update did not come: the subagent that made it is not announced.
+      await runtime.taskStarted(
+        {
+          taskId: "old-1",
+          toolUseId: "send-1",
+          subagentType: "Explore",
+          launchTool: "SendMessage",
+        },
+        deliver,
+      );
+
+      expect(announcements(sent)).toEqual([]);
+    });
+  });
+
   it("titles the child by the name a late frame gives it, and keeps its role", async () => {
     const published: AcpSessionNotification[] = [];
     const runtime = new NativeSubagentRuntime(
@@ -2090,6 +2538,164 @@ describe("NativeSubagentRuntime in the RFD form", () => {
 
     await runtime.finishTask("worker-1", "disconnected", async () => {});
     expect(states(published).at(-1)).toEqual({ state: "unknown" });
+  });
+
+  it("reports a child that may go on working unobserved as unknown, without its cancel, and keeps an idle one", async () => {
+    const { runtime, published } = await runningWorker();
+    await runtime.route(launch("launch-2", { description: "Read the docs" }), async () => {});
+    await runtime.taskStarted(
+      { taskId: "worker-2", toolUseId: "launch-2", subagentType: "Explore" },
+      async () => {},
+    );
+    await runtime.finishTask("worker-2", "completed", async () => {}, "launch-2");
+    published.length = 0;
+
+    // A conversation reset: Claude Code can keep the children running.
+    await runtime.finishAll("failed", async () => {}, { mayStillRun: true });
+    expect(published.map(({ update }) => update)).toEqual([
+      {
+        sessionUpdate: "subagent_update",
+        sessionId: "worker-1",
+        capabilities: null,
+        state: { state: "unknown" },
+      },
+    ]);
+  });
+
+  describe("a tool call that operates on a child", () => {
+    const toolCall = (
+      toolCallId: string,
+      toolName: string,
+      rawInput: Record<string, unknown>,
+      parentToolUseId?: string,
+    ): AcpSessionNotification =>
+      ({
+        sessionId: "root",
+        update: {
+          sessionUpdate: "tool_call",
+          toolCallId,
+          title: toolName,
+          status: "pending",
+          rawInput,
+          content: [{ type: "content", content: { type: "text", text: "input" } }],
+          _meta: {
+            claudeCode: { toolName, ...(parentToolUseId ? { parentToolUseId } : {}) },
+          },
+        },
+      }) as AcpSessionNotification;
+    const toolResult = (
+      toolCallId: string,
+      toolName: string,
+      content?: unknown[],
+    ): AcpSessionNotification =>
+      ({
+        sessionId: "root",
+        update: {
+          sessionUpdate: "tool_call_update",
+          toolCallId,
+          status: "completed",
+          ...(content ? { content } : {}),
+          _meta: { claudeCode: { toolName } },
+        },
+      }) as AcpSessionNotification;
+    const text = { type: "content", content: { type: "text", text: "Stopped" } };
+    const reference = { type: "session", sessionId: "worker-1" };
+    const contentOf = (notification: AcpSessionNotification | null) =>
+      (notification?.update as { content?: unknown[] } | undefined)?.content;
+
+    it("references the announced child that a TaskStop call names by its agent id", async () => {
+      const { runtime } = await runningWorker();
+
+      expect(
+        contentOf(
+          await runtime.route(
+            toolCall("stop-1", "TaskStop", { task_id: "worker-1" }),
+            async () => {},
+          ),
+        ),
+      ).toEqual([{ type: "content", content: { type: "text", text: "input" } }, reference]);
+      // An update without content would replace nothing, so it carries none.
+      const progress = toolResult("stop-1", "TaskStop");
+      (progress.update as { status?: string }).status = "in_progress";
+      expect(contentOf(await runtime.route(progress, async () => {}))).toBeUndefined();
+      // The result's content replaces the first report's, so it has the reference again.
+      expect(
+        contentOf(await runtime.route(toolResult("stop-1", "TaskStop", [text]), async () => {})),
+      ).toEqual([text, reference]);
+    });
+
+    it.each([
+      ["a task that is no child", "TaskStop", { task_id: "bash_1" }],
+      ["a child named by its name, which Claude Code resolves", "TaskStop", { task_id: "builder" }],
+      ["another tool with the same input", "Monitor", { task_id: "worker-1" }],
+    ])("references nothing for %s", async (_, toolName, input) => {
+      const { runtime } = await runningWorker({ name: "builder" });
+
+      expect(
+        contentOf(await runtime.route(toolCall("call-1", toolName, input), async () => {})),
+      ).toEqual([{ type: "content", content: { type: "text", text: "input" } }]);
+    });
+
+    it("references no child that is not announced yet, as the RFD requires", async () => {
+      const { runtime } = await runningWorker();
+      // A nested child whose launch frame, which names its parent, has not come.
+      await runtime.taskStarted(
+        { taskId: "worker-2", toolUseId: "launch-2", subagentType: "Explore" },
+        async () => {},
+      );
+      await runtime.route(launch("launch-2", { description: "Dig" }, "launch-9"), async () => {});
+
+      expect(
+        contentOf(
+          await runtime.route(
+            toolCall("stop-2", "TaskStop", { task_id: "worker-2" }),
+            async () => {},
+          ),
+        ),
+      ).toEqual([{ type: "content", content: { type: "text", text: "input" } }]);
+    });
+
+    it("references the child from a SendMessage call to it that stays a tool call", async () => {
+      const { runtime } = await runningWorker();
+
+      // The message resumes no child, so the call is shown at its end.
+      await expect(
+        runtime.route(toolCall("send-1", "SendMessage", { to: "worker-1" }), async () => {}),
+      ).resolves.toBeNull();
+      const shown = await runtime.route(
+        toolResult("send-1", "SendMessage", [text]),
+        async () => {},
+      );
+      expect(shown).toMatchObject({ sessionId: "root", update: { sessionUpdate: "tool_call" } });
+      expect(contentOf(shown)).toEqual([text, reference]);
+    });
+
+    it("references the child from its launch call that a permission request showed", async () => {
+      const { runtime } = await runningWorker();
+
+      const shown = await runtime.route(
+        launchResult("launch-1", "completed", "Done"),
+        async () => {},
+        "root",
+      );
+      expect(contentOf(shown)).toEqual([
+        { type: "content", content: { type: "text", text: "Done" } },
+        reference,
+      ]);
+    });
+
+    it("references nothing in AIR's draft", async () => {
+      const runtime = new NativeSubagentRuntime(
+        "air",
+        "root",
+        sessionWith(child({ sessionId: "worker-1", announced: true })),
+        async () => {},
+        { log: () => {} },
+      );
+      const call = toolCall("stop-1", "TaskStop", { task_id: "worker-1" });
+
+      await expect(runtime.route(call, async () => {})).resolves.toEqual(call);
+    });
   });
 
   it("reports a child as requires_action while its requests are open", async () => {
