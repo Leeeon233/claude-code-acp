@@ -9,10 +9,15 @@ import {
   type ClientCapabilities,
   type InitializeRequest,
 } from "@agentclientprotocol/sdk/unstable";
+import type { HookCallbackMatcher, Settings } from "@anthropic-ai/claude-agent-sdk";
+import { mkdir, writeFile } from "node:fs/promises";
+import { request } from "node:http";
+import path from "node:path";
 
-/** The context-usage report the base mock query returns. `rawMaxTokens`
- *  matches the agent's DEFAULT_CONTEXT_WINDOW so window-related assertions
- *  don't shift in tests that don't care about context usage. */
+/** The context-usage report the base mock query returns: a 200K window, as
+ *  Claude Code reports for `claude-sonnet-4-5`. It differs from the agent's
+ *  DEFAULT_CONTEXT_WINDOW, so a test can tell a window that was read from the
+ *  default. */
 export const DEFAULT_CONTEXT_USAGE = { totalTokens: 0, rawMaxTokens: 200000 };
 
 /**
@@ -34,6 +39,8 @@ export function makeMockQuery(overrides: Record<string, unknown> = {}) {
     setPermissionMode: async () => {},
     supportedCommands: async () => [],
     mcpServerStatus: async () => [],
+    setMcpServers: async () => ({ added: [], removed: [], errors: {} }),
+    applyFlagSettings: async () => {},
     getContextUsage: async () => DEFAULT_CONTEXT_USAGE,
     // No ultracode fields: session creation falls back to settings and the
     // model's effort levels, as with a CLI that does not report them.
@@ -42,6 +49,48 @@ export function makeMockQuery(overrides: Record<string, unknown> = {}) {
     interrupt: async () => undefined,
     [Symbol.asyncIterator]: async function* () {},
     ...overrides,
+  };
+}
+
+/**
+ * Claude Code's answer to `get_settings`, with the members and `applied`
+ * fields that 2.1.333 sends: the merged `effective` settings, a `sources`
+ * entry for each tier that holds settings, and what the session runs.
+ * `user` is the user settings tier, `policy` the managed one, which wins in
+ * `effective`, and `model` the resolved id of the model that the session
+ * runs (`claude-sonnet-5-5` for a `claude-sonnet-5-5[1m]` pin).
+ */
+export function cliSettingsReport(
+  report: { user?: Settings; policy?: Settings; model?: string } = {},
+) {
+  const tiers = [
+    { source: "userSettings", settings: report.user },
+    { source: "policySettings", settings: report.policy },
+  ];
+  return {
+    effective: {
+      ...report.user,
+      ...report.policy,
+      ...((report.user?.permissions || report.policy?.permissions) && {
+        permissions: { ...report.user?.permissions, ...report.policy?.permissions },
+      }),
+    },
+    sources: tiers.filter((tier) => tier.settings && Object.keys(tier.settings).length > 0),
+    served_settings_state: "ineligible",
+    applied: {
+      model: report.model ?? "claude-opus-5-5",
+      effort: "medium",
+      advisor: null,
+      ultracode: false,
+      ultracodeRequested: false,
+      ultracodeAvailable: true,
+      ultrathinkAvailable: false,
+      outsideFileToolReadsBlocked: false,
+      outsideFileToolWritesBlocked: false,
+      outsideBlocksCountLaunchFoldersOnly: false,
+      launchEnvLeftOwnFilesInPlace: true,
+      apiProvider: "firstParty",
+    },
   };
 }
 
@@ -55,6 +104,32 @@ export function startupFailure(reason: string, cliMessage: string): Error {
     telemetryMessage: "Claude Code returned an error result",
     errorClass: "error_result",
     startupFailureReason: reason,
+  });
+}
+
+/**
+ * The {@link startupFailure} of Claude Code 2.1.331 for a start with MCP
+ * servers under a managed `disableSideloadFlags`.
+ */
+export function sideloadRefusal(): Error {
+  return startupFailure(
+    "sideload_flags_disabled",
+    "--mcp-config is disabled by your organization's managed settings (disableSideloadFlags). " +
+      "Plugins, custom agents, and MCP servers can only be loaded from sources your administrator has approved. " +
+      "Ask your administrator to remove disableSideloadFlags from managed settings, or use an approved marketplace / settings file instead.",
+  );
+}
+
+/**
+ * The error `setModel()` rejects with when Claude Code refuses the switch, as
+ * SDK 0.3.325 builds it from the CLI's answer: `errorCode` is the answer's
+ * `error_code`, such as `not_found` for "Model 'gpt-4' not found".
+ */
+export function setModelRefusal(message: string, errorCode: string): Error {
+  return Object.assign(new Error(message), {
+    telemetryMessage: "Claude Code control request failed (set_model)",
+    errorClass: "control_request_failed",
+    errorCode,
   });
 }
 
@@ -80,4 +155,225 @@ export function heldRequest<T>(_params?: unknown, signal?: AbortSignal): Promise
     if (signal?.aborted) cancel();
     else signal?.addEventListener("abort", cancel, { once: true });
   });
+}
+
+/** A transcript record of a user message. */
+export function transcriptUser(uuid: string, content: string, extra: object = {}) {
+  return { type: "user", uuid, message: { role: "user", content }, ...extra };
+}
+
+/** A transcript record of an assistant text response. */
+export function transcriptAssistant(uuid: string, text: string) {
+  return {
+    type: "assistant",
+    uuid,
+    message: {
+      id: `msg_${uuid}`,
+      role: "assistant",
+      model: "claude-opus-5",
+      content: [{ type: "text", text }],
+    },
+  };
+}
+
+/** A `compact_boundary` as Claude Code writes it: no parent, and the last
+ *  message before it in `logicalParentUuid`. */
+export function transcriptCompactBoundary(
+  uuid: string,
+  logicalParentUuid: string,
+  compactMetadata: object = {},
+) {
+  return {
+    type: "system",
+    subtype: "compact_boundary",
+    uuid,
+    parentUuid: null,
+    logicalParentUuid,
+    compactMetadata: { trigger: "manual", preTokens: 1000, ...compactMetadata },
+  };
+}
+
+/** The summary message that follows a `compact_boundary`. */
+export function transcriptCompactSummary(
+  uuid: string,
+  content = "This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.\n\n" +
+    "Summary:\n1. Primary Request and Intent:\n   Say hi.\n\n" +
+    "Continue the conversation from where it left off without asking the user any further questions. Resume directly — do not acknowledge the summary.",
+) {
+  return transcriptUser(uuid, content, { isCompactSummary: true });
+}
+
+/** Writes `<directory>/<sessionId>.jsonl` as Claude Code does: each record
+ *  links to the record before it, except a record that sets its own
+ *  `parentUuid`. */
+export async function writeTranscript(
+  directory: string,
+  sessionId: string,
+  records: Record<string, unknown>[],
+): Promise<void> {
+  await mkdir(directory, { recursive: true });
+  let parentUuid: unknown = null;
+  const lines = records.map((record) => {
+    const line = {
+      parentUuid,
+      sessionId,
+      isSidechain: false,
+      timestamp: "2026-10-11T00:00:00.000Z",
+      ...record,
+    };
+    parentUuid = record.uuid;
+    return JSON.stringify(line);
+  });
+  await writeFile(path.join(directory, `${sessionId}.jsonl`), lines.join("\n") + "\n");
+}
+
+/** The `_meta` of every MCP 2026-07-28 request of Claude Code 2.1.325, as its HTTP client sends it. */
+const CLAUDE_CODE_MCP_META = {
+  "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+  "io.modelcontextprotocol/clientInfo": {
+    name: "claude-code",
+    title: "Claude Code",
+    version: "2.1.325",
+    description: "Anthropic's agentic coding tool",
+    websiteUrl: "https://claude.com/claude-code",
+  },
+  "io.modelcontextprotocol/clientCapabilities": {
+    roots: { listChanged: true },
+    elicitation: { form: {}, url: {} },
+  },
+};
+
+/**
+ * Sends the MCP request `method` to the HTTP server of an SDK config, as
+ * Claude Code 2.1.325 sends it: one JSON-RPC request in a POST, with the
+ * headers that mirror its version, method and tool name. A `tools/call` has
+ * the id of its tool use (`toolUseId`) and a progress token in `_meta`.
+ * `headers` replace the config's own, which carry the server's bearer token.
+ * `abandoned` closes the request's connection, as Claude Code does when it
+ * gives a request up. The promise then rejects.
+ *
+ * Resolves with the HTTP status and the JSON-RPC messages of the response:
+ * the one message of a JSON body, or every message of an event stream. It
+ * uses `node:http`: the test setup stubs the global `fetch`.
+ */
+export function claudeCodeMcpRequest(
+  config: { url: string; headers?: Record<string, string> },
+  method: string,
+  params: Record<string, unknown> = {},
+  headers: Record<string, string> | undefined = config.headers,
+  toolUseId = "toolu_01",
+  abandoned?: AbortSignal,
+): Promise<{ status: number; messages: Array<Record<string, any>> }> {
+  const meta =
+    method === "tools/call"
+      ? { ...CLAUDE_CODE_MCP_META, "claudecode/toolUseId": toolUseId, progressToken: 1 }
+      : CLAUDE_CODE_MCP_META;
+  const body = JSON.stringify({
+    jsonrpc: "2.0",
+    id: 1,
+    method,
+    params: { ...params, _meta: meta },
+  });
+  return new Promise((resolve, reject) => {
+    const post = request(
+      config.url,
+      {
+        method: "POST",
+        signal: abandoned,
+        headers: {
+          ...headers,
+          accept: "application/json, text/event-stream",
+          "content-type": "application/json",
+          "content-length": Buffer.byteLength(body),
+          "mcp-protocol-version": "2026-07-28",
+          "mcp-method": method,
+          ...(typeof params.name === "string" ? { "mcp-name": params.name } : {}),
+        },
+      },
+      (response) => {
+        const chunks: Buffer[] = [];
+        response.on("data", (chunk: Buffer) => chunks.push(chunk));
+        response.on("error", reject);
+        response.on("end", () => {
+          const text = Buffer.concat(chunks).toString("utf8");
+          const messages = response.headers["content-type"]?.startsWith("text/event-stream")
+            ? text
+                .split("\n\n")
+                .flatMap((event) => event.split("\n").filter((line) => line.startsWith("data: ")))
+                .map((line) => JSON.parse(line.slice("data: ".length)))
+            : [JSON.parse(text)];
+          resolve({ status: response.statusCode ?? 0, messages });
+        });
+      },
+    );
+    post.on("error", reject);
+    post.end(body);
+  });
+}
+
+/**
+ * The message of the JSON-RPC error (`-33002`) that the HTTP bridge of
+ * `@agentclientprotocol/sdk` 2.12.0 answers Claude Code with, when the client
+ * rejected the `mcp/message` request with `-32602` and the message
+ * `Invalid params: <reason>`. Claude Code 2.1.330 passes it on as it is: as
+ * the `error` of a PostToolUseFailure hook, and as the tool's result, which
+ * the adapter reports as the output of the failed tool call.
+ */
+export const mcpRefusalMessage = (reason: string): string =>
+  `The MCP server refused this request before running it. Reason: ${reason}. ` +
+  "Changing the tool arguments will not help.";
+
+/**
+ * Runs the hooks of `event` for the tool use `use` of a tool of an MCP server,
+ * as Claude Code 2.1.330 runs them: the hooks of each matcher without a
+ * pattern, or whose pattern matches the tool's whole name, with the input
+ * that it sends them. A subagent's tool use also names the subagent
+ * (`agentId`) and its type (`agentType`), which is `workflow-subagent` for an
+ * agent that a workflow runs. `server` is the name that the tool's server was
+ * declared with, when the tool's name has another one for it (`my tools` in
+ * `mcp__my_tools__echo`).
+ */
+export async function runMcpToolHooks(
+  hooks: Partial<Record<string, HookCallbackMatcher[]>> | undefined,
+  event: "PreToolUse" | "PostToolUse" | "PostToolUseFailure",
+  use: {
+    id: string;
+    tool: string;
+    server?: string;
+    input?: unknown;
+    agentId?: string;
+    agentType?: string;
+  },
+): Promise<void> {
+  const server = use.server ?? use.tool.split("__")[1];
+  const input = {
+    session_id: "claude-session",
+    transcript_path: "/claude/projects/workspace/claude-session.jsonl",
+    cwd: "/workspace",
+    prompt_id: "prompt-1",
+    permission_mode: "default",
+    ...(use.agentId !== undefined
+      ? { agent_id: use.agentId, agent_type: use.agentType ?? "general-purpose" }
+      : {}),
+    effort: { level: "medium" },
+    hook_event_name: event,
+    tool_name: use.tool,
+    tool_input: use.input ?? {},
+    ...(event === "PostToolUse" ? { tool_response: [{ type: "text", text: "pong" }] } : {}),
+    tool_use_id: use.id,
+    // The message of the JSON-RPC error that the MCP server answered with.
+    ...(event === "PostToolUseFailure"
+      ? { error: mcpRefusalMessage("the tools server needs a sessionId"), is_interrupt: false }
+      : {}),
+    ...(event !== "PreToolUse" ? { duration_ms: 3 } : {}),
+    mcp_server: { name: server, source: "dynamic" },
+  };
+  for (const matcher of hooks?.[event] ?? []) {
+    if (matcher.matcher !== undefined && !new RegExp(`^(?:${matcher.matcher})$`).test(use.tool)) {
+      continue;
+    }
+    for (const hook of matcher.hooks) {
+      await hook(input as never, use.id, { signal: new AbortController().signal });
+    }
+  }
 }

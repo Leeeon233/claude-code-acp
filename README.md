@@ -16,9 +16,11 @@ This tool implements an ACP agent by using the official [Claude Agent SDK](https
 - Nested subagent transcripts
 - Interactive (and background) terminals
 - Custom [Slash commands](https://docs.anthropic.com/en/docs/claude-code/slash-commands)
-- Client MCP servers
+- Client MCP servers, including the ones that the client serves over the ACP connection ([MCP-over-ACP](https://agentclientprotocol.com/rfds/mcp-over-acp), `"type": "acp"`). Where an organization's managed settings (`disableSideloadFlags`) keep them out, a session starts without them and says so in a notice
 - An Ultracode session config option, which turns on Claude Code's dynamic workflows for every task. It appears when dynamic workflows are enabled and the model supports ultracode (any model with `xhigh` effort)
 - `/mcp` in the chat: the MCP server status as a list. The adapter runs `/mcp reconnect`, `/mcp enable`, and `/mcp disable` through the SDK control API, because Claude Code refuses them in SDK mode. A reconnect of an ACP server that needs authentication starts MCP OAuth through URL elicitation
+- `/plugin` (aliases `/plugins`, `/marketplace`) in the chat: the adapter runs `claude plugin …` for install, uninstall, enable, disable, update, and list, and `marketplace add|list|remove|update`, because Claude Code refuses `/plugin` in SDK mode, then reloads the session's plugins. It is not available in remote (`sdk-url`) sessions
+- Prompt suggestions: the prompt that Claude Code predicts the user sends next, as ACP's unstable `prompt_suggestions_update`, for a client that advertises `session.promptSuggestions`
 - Session-scoped long-running goals for AIR through the [goal extension](docs/air-extensions.md#goal) under `_meta.jetbrains.air.goal`
 - Structured errors, recovery, and warnings through the opt-in [session failure extension](docs/air-extensions.md#session-failure)
 - Concrete model and effort defaults through the opt-in [recommended config value extension](docs/air-extensions.md#recommended-config-values)
@@ -161,6 +163,10 @@ Claude CLI (`claude`) it runs. Keep them in the same directory; a symlink to
 instead, set `CLAUDE_CODE_EXECUTABLE`. On Alpine, install `libgcc` and
 `libstdc++` first.
 
+A CLI named with `CLAUDE_CODE_EXECUTABLE` must be Claude Code 2.1.328 or newer:
+the adapter sends a session's MCP servers and settings to Claude Code over
+stdin. With an older one, a session that has either does not start.
+
 To build one for your machine (needs [Bun](https://bun.sh)) and check it:
 
 ```sh
@@ -168,96 +174,49 @@ npm run build:binary
 npm run smoke:binary            # add `-- --full` to drive a real session; needs a Claude login
 ```
 
-### Subagent sessions
+### ACP v2 (Preview)
 
-A client that declares `clientCapabilities.subagents`, other than JetBrains AIR, gets each Agent or
-Task subagent as its own child session, following the [subagents RFD](https://github.com/agentclientprotocol/agent-client-protocol/blob/main/docs/rfds/subagents.mdx):
-
-- `subagent_update` on the parent announces the child before any of its traffic, with the
-  parent's `title` and `description` for it, and reports its work state: `running`,
-  `requires_action` while one of its requests is open (and `running` again when the last one ends,
-  unless a cancel withdrew it: the child is stopping then), and `idle` when its work ends, with
-  `end_turn` or `cancelled` when the SDK gives the reason. A failure is `idle` with the `error`
-  stop reason and the SDK's error text as its `error`. The child keeps its session for every
-  delegation to it.
-- A child that runs outside its parent's working directory, such as an Agent call with
-  `isolation: "worktree"`, gets its `cwd` on `subagent_update` before its first tool call. The
-  adapter takes it from the `cwd` of the child's own hooks: its SubagentStart hook runs before its
-  first model request. It sends `cwd: null` when the child is back in its parent's directory. A
-  child in its parent's directory gets no `cwd`, and no child gets `additionalDirectories`: Claude
-  Code gives a subagent the session's additional directories, so it inherits them. A replay
-  announces a child with the `cwd` that its transcript recorded, and clears it after the response
-  when that directory no longer exists.
-- Session messages replace the Agent or Task call that launches the child, which its parent is
-  not shown:
-  - The launch's prompt is a `session_message` in both transcripts: the parent's outgoing view and
-    the child's incoming one. Both use the launch's tool use id, and each names the other with the
-    draft RFD's `recipientMessageId` and `senderMessageId`.
-  - A foreground child's answer, from the launch's result, is the child's `session_message` to
-    the parent. In Claude Code's hand-back mode, the child's `SubagentHandback` call is its
-    message to the parent instead, in both transcripts and linked the same way.
-  - A launch whose child is never exposed is shown as a tool call after all, with its final
-    status.
-- The message of a SendMessage call that resumes the child is a `session_message` in the child's
-  transcript. The SendMessage call stays a tool call of the session that made it.
-- `session/cancel` on the parent interrupts Claude Code, which stops the foreground children that
-  the turn waits on. Background children keep running, as the RFD prefers; a client stops one with
-  its own `cancel`. Each stopped child reports `idle` with `cancelled` from Claude Code's own
-  events, and its open requests are withdrawn. The adapter ends no child at a cancel itself, so a
-  child that keeps running keeps its open requests and its open tool calls. To spare background
-  children, the adapter declares the SDK option `perTaskStopAffordance`, which a client can turn
-  off in `_meta.claudeCode.options`. That option spares background workflows too, which a client
-  cannot stop, so the adapter stops them after the interrupt, as Claude Code did without it.
-  Background commands keep running after a cancel either way. A tool call of a stopped child that Claude Code reports no
-  result for, such as the command it was running, ends in the child's session before the cancelled
-  prompt resolves. When Claude Code stops a background child after that, or while no prompt runs,
-  the tool call ends right after the child reports `idle`. A child that still runs when Claude Code
-  exits is `idle` with no stop reason.
-- A child whose parent is not yet known when it ends is not exposed, since the RFD forbids
-  guessing its parent.
-- A replay restores each child under its live session id, from its own transcript, with the same
-  session messages as live, and its end is an `idle` before the response.
-  A launch without Claude Code's metadata file for the child stays an ordinary tool call of the
-  parent, and a notice, for a client that takes notices, says that subagent history is missing.
-- After a load or resume, with or without replay, a SendMessage that resumes an agent from before
-  it runs that agent in its session from before. Before the agent's traffic, each of its ancestors
-  that the client was not told about in this connection is announced, parent before child and
-  with no work state, as the RFD requires. An agent whose launch the session's history does not
-  record stays unexposed.
-- Each running child is announced with the `cancel` capability. `session/cancel` with the child's
-  session id stops that child's current work, through the SDK's `Query.stopTask`, and not its
-  parent's: Claude Code also stops the foreground children it waits on, and the parent's turn goes
-  on. Each stopped child reports `idle` with `cancelled` from Claude Code's own events, and its
-  requests that the stop withdraws report no `running` first. A replayed child, which no longer
-  runs, gets no capabilities. A client cannot prompt or otherwise change a child.
-
-An [ACP v2](#experimental-acp-v2) client gets the same without declaring anything, since subagents
-are part of v2's baseline. Each child also reports its work state as its own `state_update`, right
-after the parent's copy.
-
-JetBrains AIR keeps the earlier draft of the RFD (`subagent_spawned`, `subagent_state_update`),
-which it enables with `nativeSubagentSessions` in `_meta.jetbrains.air.capabilities`. See
-[AIR extensions](docs/air-extensions.md#native-subagent-sessions).
-
-Without either signal, Agent and Task stay ordinary tool calls and child interactions stay on the
-root session. Clients that use the historical `_meta["subagent-transcript"]` capability or the
-`forwardSubagentText` session option retain the flattened child transcript.
-
-### Experimental ACP v2
-
-The adapter also serves the [draft ACP v2](https://agentclientprotocol.com/protocol/v2/overview):
-a client that asks for protocol version 2 or later in `initialize` gets v2, and every other client
-gets v1. The draft can still change, and this surface changes with it.
+The adapter also serves [ACP v2](https://agentclientprotocol.com/protocol/v2/overview), which is in
+Preview: a client that asks for protocol version 2 or later in `initialize` gets v2, and every other
+client gets v1. v2 is not frozen yet, and this surface changes with it.
 
 `CLAUDE_AGENT_ACP_PROTOCOL` limits the adapter to one version. With `v1`, a client that asks
 for v2 is negotiated down to v1. With `v2`, the adapter rejects the `initialize` of a v1 client.
 `auto`, the default, serves both.
 
 On v2 the adapter serves the session baseline (`session/new`, `session/list`, `session/resume`
-with replay, `session/close`, `session/prompt`, `session/cancel`), `session/delete`,
-`session/fork`, additional directories, config options (the mode is one), plans, notices,
+with replay, which `replay_complete` ends, `session/close`, `session/prompt`, `session/cancel`), `session/delete`,
+`session/fork`, `session/status`, `session/options` (with initial `configOptions` on `session/new`,
+`session/resume` and `session/fork`), `session/set_title`, additional directories, config options (the mode is one), plans, notices,
 compaction, display terminals for commands, permission requests, elicitation, providers, auth, and
-[subagents](#subagent-sessions). Steering and the AIR extensions are v1 only for now.
+[subagents](docs/subagent-sessions.md). Steering is v1 only for now.
+
+On v2, the `command` of a stdio MCP server must be an absolute path, such as `/usr/local/bin/npx`.
+`session/new`, `session/resume` and `session/fork` fail with `-32602` for a relative one, such as
+`npx`. A v1 client can still send one.
+
+`session/prompt` takes an `idempotencyKey`: a prompt that a client sends again with the same key
+is inserted once, and the retry gets the first `messageId`. The key is known for as long as Claude
+Code stores the message, also after a restart. A prompt that Claude Code does not store, such as a
+local command, keeps its key until `session/close` or the end of the connection.
+
+A client can [read and follow a stored session](docs/session-read.md) through `_session/read` while a terminal continues writing it.
+
+The adapter announces a session cursor (`cursor_update`) before each user message that follows
+another entry of the conversation, live and in a replay. `session/fork` with its `cursorId` copies
+the history before that message, and fails with `-32602` for any other `cursorId`. A v1 client gets
+cursors only when it declares `clientCapabilities.session.cursors`. A v1 replay (`session/load`)
+anchors each cursor `before` its replayed user message. A live v1 prompt is not reported to the
+client that sent it, so its cursor is anchored `after` the last agent message, thought, tool call or
+compaction before it, with the same `cursorId` that a later replay issues. A session that was
+resumed without a replay has no such entity, so its live prompts get no cursor until it replays.
+When a v1 turn reports no entity (it was cancelled or failed before any output, or it was a slash
+command), the next prompt's cursor has the same `after <entity>` anchor as the previous prompt's
+cursor, with a different `cursorId`: the client uses the latest.
+
+v2 is served by the v2 agent in `src/v2/`, which runs straight on Claude
+Code instead of translating to v1. A v2 client that declares JetBrains AIR
+(`_meta.jetbrains.air`) also gets the AIR extensions that ACP v2 does not cover.
 
 ## Contribution Policy
 
