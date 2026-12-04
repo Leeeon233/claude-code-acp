@@ -77,6 +77,8 @@ export interface ElicitationHost {
   readonly support: ElicitationSupport;
   /** The client is JetBrains AIR: AskUserQuestion's "Other" fields carry AIR's custom answer marker. */
   readonly airClient: boolean;
+  /** The client negotiated Lody's `elicitation.answerNotes` extension for AskUserQuestion. */
+  readonly answerNotes: boolean;
   createElicitation(
     request: CreateElicitationRequest,
     signal: AbortSignal,
@@ -150,6 +152,7 @@ export class SessionElicitations {
       return answerAskUserQuestion(toolInput, {
         sessionId: target.sessionId,
         toolUseID: options.toolUseID,
+        answerNotes: this.host.answerNotes,
         airClient: this.host.airClient,
         reportUnanswered: () => this.reportUnanswered,
         logger: this.host.logger,

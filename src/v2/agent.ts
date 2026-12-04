@@ -1,9 +1,17 @@
-import { LODY_EXTENSION_METHODS } from "acp-extension-core";
 import {
-  LODY_SESSION_ARCHIVE_CAPABILITY,
-  setLodySessionArchived,
-} from "../session-index/lody-archive.js";
+  LODY_EXTENSION_METHODS,
+  type RateLimitsGetRequest,
+  type RateLimitsGetResponse,
+} from "acp-extension-core";
+import { setLodySessionArchived } from "../session-index/lody-archive.js";
 import { parseSessionIdRequest } from "../session-index/service.js";
+import { getUsage } from "../usage.js";
+import {
+  GOAL_CONTROL_METHOD,
+  parseGoalRequest,
+  type GoalControlResponse,
+  type GoalRequest,
+} from "../goal-extension.js";
 /**
  * The ACP v2 core: serves ACP v2 straight from Claude Code, without
  * `ClaudeAcpAgent`.
@@ -45,7 +53,7 @@ import { startsWithRemoteControl } from "../remote-control.js";
 import { AnnouncedChildren, restrictedChild } from "../acp-subagents.js";
 import { claudeCliPath, cliDelivery } from "../claude-cli.js";
 import { clientSystemPrompt, sessionSystemPrompt } from "../client-system-prompt.js";
-import type { ElicitationSupport } from "../elicitation.js";
+import { clientSupportsAnswerNotes, type ElicitationSupport } from "../elicitation.js";
 import { forkSession, getLodyForkTurnId } from "../fork-session.js";
 import { supportsMcpOAuth } from "../mcp-oauth.js";
 import {
@@ -85,7 +93,12 @@ import { SettingsManager } from "../settings.js";
 import { STARTUP_FAILURE_RESULTS_ENV, startupFailureError } from "../startup-failure.js";
 import { createPostToolUseHook } from "../tools.js";
 import { Pushable } from "../utils.js";
-import { V2_SESSION_CAPABILITIES } from "./initialize.js";
+import {
+  CLAUDE_LODY_V2_CAPABILITIES,
+  isLodyClient,
+  parseRateLimitsGetRequest,
+  V2_SESSION_CAPABILITIES,
+} from "./initialize.js";
 import {
   initialConfigRequests,
   v1ForkSessionRequest,
@@ -155,6 +168,12 @@ export function v2AgentApp(
       )
       .onRequest(LODY_EXTENSION_METHODS.sessionUnarchive, parseSessionIdRequest, ({ params }) =>
         agent.setLodySessionArchived(params.sessionId, false),
+      )
+      .onRequest(LODY_EXTENSION_METHODS.rateLimitsGet, parseRateLimitsGetRequest, ({ params }) =>
+        agent.getRateLimits(params),
+      )
+      .onRequest(GOAL_CONTROL_METHOD, parseGoalRequest, ({ params, signal }) =>
+        agent.goal(params, signal),
       )
       .onRequest(v2.methods.agent.session.resume, ({ params }) => agent.resumeSession(params))
       .onRequest(
@@ -238,6 +257,10 @@ class V2Agent implements AgentHandle, SessionConnection {
   private clientCapabilities: v2.ClientCapabilities | null | undefined;
   /** The elicitation modes that the client advertised in `initialize`. */
   elicitation: ElicitationSupport = { form: false, url: false };
+  /** Whether the client negotiated Lody's `elicitation.answerNotes` extension. */
+  answerNotes = false;
+  /** Whether the client declared Lody extension metadata (`_meta.lody`) in `initialize`. */
+  lodyClient = false;
   /** The AIR extensions that the client takes (see `air.ts`). */
   air: AirSupport = NO_AIR;
   /** The forms of the predicted follow-up prompt that the client takes, read at `initialize`. */
@@ -365,6 +388,12 @@ class V2Agent implements AgentHandle, SessionConnection {
     return this.ctx.notify(v2.methods.client.elicitation.complete, params);
   }
 
+  notifyExt(method: `_${string}`, params: Record<string, unknown>): Promise<void> {
+    return this.ctx.notify(method, params).catch((error) => {
+      this.logger.error(`Failed to send extension notification ${method}:`, error);
+    });
+  }
+
   ended(session: V2Session): void {
     // The old query of a restart that replaced it already.
     if (this.sessions.get(session.sessionId) !== session) return;
@@ -397,6 +426,8 @@ class V2Agent implements AgentHandle, SessionConnection {
       form: request.capabilities?.elicitation?.form != null,
       url: request.capabilities?.elicitation?.url != null,
     };
+    this.answerNotes = clientSupportsAnswerNotes(request.capabilities);
+    this.lodyClient = isLodyClient(request.capabilities);
     this.air = airSupport(request.capabilities);
     this.promptSuggestions = {
       meta: this.air.client,
@@ -415,11 +446,31 @@ class V2Agent implements AgentHandle, SessionConnection {
         auth,
         _meta: {
           ..._meta,
-          lody: { sessionArchive: LODY_SESSION_ARCHIVE_CAPABILITY },
+          lody: CLAUDE_LODY_V2_CAPABILITIES,
         },
       },
       authMethods,
     };
+  }
+
+  async getRateLimits(_request: RateLimitsGetRequest): Promise<RateLimitsGetResponse> {
+    return (
+      (await getUsage()) ?? {
+        rateLimits: [],
+        fetchedAtEpochSeconds: Math.floor(Date.now() / 1000),
+      }
+    );
+  }
+
+  async goal(params: GoalRequest, signal: AbortSignal): Promise<GoalControlResponse> {
+    this.lodyClient = true;
+    this.session(params.sessionId, "goal");
+    const command = params.action === "set" ? `/goal ${params.objective}` : "/goal clear";
+    await this.prompt(
+      { sessionId: params.sessionId, prompt: [{ type: "text", text: command }] },
+      signal,
+    );
+    return {};
   }
 
   async readSession(params: unknown, signal: AbortSignal): Promise<{ cursorId?: string }> {
@@ -1149,6 +1200,7 @@ class V2Agent implements AgentHandle, SessionConnection {
     keys.queryStarted(resume !== undefined);
     session.start(q, config, opened.mcpServers, keys, {
       resumed: resume !== undefined,
+      resumeId: resume,
       mcpServersRefused: opened.mcpServersRefused,
     });
     this.sessions.set(sessionId, session);

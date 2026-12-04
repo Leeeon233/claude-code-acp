@@ -49,10 +49,21 @@ import type {
   PermissionMode,
   PermissionResult,
   Query,
+  SDKActiveGoalMessage,
   SDKMessage,
   SDKResultMessage,
   SDKUserMessage,
 } from "@anthropic-ai/claude-agent-sdk";
+import { LODY_EXTENSION_METHODS, type ModelUsage } from "acp-extension-core";
+import { readResumedUsageBaseline, type ResumedUsageBaseline } from "../resumed-session.js";
+import {
+  getUsage,
+  isZeroUsageReading,
+  resultUsageIncrement,
+  toAccountingModelUsage,
+  usageBaselineSessionState,
+} from "../usage.js";
+import { goalUpdateFromPrompt, toGoalSnapshot, type GoalSnapshot } from "../goal-extension.js";
 import { AUTONOMOUS_RESULT_ORIGINS, isAbortedResult } from "../result-end.js";
 import { promptToClaude } from "../prompt-to-claude.js";
 import type { Logger } from "../logger.js";
@@ -109,6 +120,12 @@ export interface SessionConnection {
   ): Promise<v2.RequestPermissionResponse>;
   /** The elicitation modes that the client advertised. */
   readonly elicitation: ElicitationSupport;
+  /** Whether the client negotiated Lody's `elicitation.answerNotes` extension. */
+  readonly answerNotes: boolean;
+  /** Whether the client declared Lody extension metadata (`_meta.lody`) in `initialize`. */
+  readonly lodyClient: boolean;
+  /** Sends a `_`-prefixed extension notification to the client. */
+  notifyExt(method: `_${string}`, params: Record<string, unknown>): Promise<void>;
   /** The forms of the predicted follow-up prompt that the client takes, read at `initialize`. */
   readonly promptSuggestions: PromptSuggestionForms;
   createElicitation(
@@ -182,6 +199,21 @@ export class V2Session implements RequestTarget {
   /** The result that ended the open turn, with what the turn spent. */
   private lastEnd: TurnEnd | undefined;
   private usage = new ResultUsage(false);
+  /** Lody per-turn token accounting baseline & state (`_lody/session/usage_update`). */
+  private pendingUsageBaseline: Promise<ResumedUsageBaseline> | undefined;
+  private usageQueryReading: Record<string, ModelUsage> | undefined;
+  private usageReadingUnknown = false;
+  private unknownUsageCostModels: Set<string> | undefined;
+  /** Last published Lody goal snapshot and optimistic `/goal` state. */
+  private lastPublishedGoal: GoalSnapshot | null | undefined;
+  private pendingGoalUpdate:
+    | {
+        commandUuid: string;
+        expected: GoalSnapshot | null;
+        previous: GoalSnapshot | null | undefined;
+        started: boolean;
+      }
+    | undefined;
   /**
    * Whether Claude Code's `idle` for the last result is still to come. It can
    * come after the next cycle's first output, and does not end that cycle.
@@ -357,6 +389,7 @@ export class V2Session implements RequestTarget {
       sessionId,
       logger: connection.logger,
       support: connection.elicitation,
+      answerNotes: connection.answerNotes,
       airClient: connection.air.client,
       createElicitation: (request, signal) =>
         unlessWithdrawn(signal, () => connection.createElicitation(request, signal)),
@@ -398,12 +431,23 @@ export class V2Session implements RequestTarget {
     config: SessionConfig,
     mcpServers: McpServers,
     keys: PromptKeys,
-    { resumed = false, mcpServersRefused = false } = {},
+    {
+      resumed = false,
+      resumeId,
+      mcpServersRefused = false,
+    }: { resumed?: boolean; resumeId?: string; mcpServersRefused?: boolean } = {},
   ): void {
     this.query = query;
     this.config = config;
     this.keys = keys;
     this.usage = new ResultUsage(resumed);
+    this.pendingUsageBaseline =
+      resumed && resumeId && this.connection.lodyClient
+        ? readResumedUsageBaseline(resumeId, this.connection.logger)
+        : undefined;
+    this.usageQueryReading = undefined;
+    this.usageReadingUnknown = false;
+    this.unknownUsageCostModels = undefined;
     this.hasHistory = resumed;
     this.mcpServers = JSON.stringify(mcpServers);
     this.mcpServersRefused = mcpServersRefused;
@@ -1149,6 +1193,10 @@ export class V2Session implements RequestTarget {
     if ((message as { type: string }).type === "command_lifecycle") {
       return this.lifecycle(message as unknown as CommandLifecycleFrame);
     }
+    if ((message as { type: string }).type === "active_goal") {
+      this.publishRuntimeGoal(toGoalSnapshot(message as unknown as SDKActiveGoalMessage));
+      return;
+    }
     // Before the tasks take a subagent's messages: its file edits are the turn's.
     this.fileChanges?.message(message);
     // Task events, and a subagent's messages, which go to its session.
@@ -1367,6 +1415,7 @@ export class V2Session implements RequestTarget {
     const prompt = this.takePrompt(uuid);
     if (!prompt) return;
     this.fileChanges?.promptStarted(uuid);
+    this.publishGoalFromPrompt(prompt.prompt, uuid);
     this.send({ sessionUpdate: "user_message", messageId: uuid, content: prompt.prompt });
     if (this.hasHistory && promptGetsCursor(prompt.prompt)) this.send(forkCursorUpdate(uuid));
     this.hasHistory = true;
@@ -1422,6 +1471,13 @@ export class V2Session implements RequestTarget {
     if (!(message.origin && AUTONOMOUS_RESULT_ORIGINS.has(message.origin.kind))) {
       this.fastModeReported(message, "result");
     }
+    if (this.pendingGoalUpdate?.started) {
+      const pendingGoalUpdate = this.pendingGoalUpdate;
+      this.pendingGoalUpdate = undefined;
+      if (message.is_error || message.stop_reason === "refusal") {
+        this.publishGoal(pendingGoalUpdate.previous ?? null);
+      }
+    }
     this.reports.result(message);
     // Before the result's text below, which can repeat the failed request's.
     this.reportApiError(end);
@@ -1429,10 +1485,17 @@ export class V2Session implements RequestTarget {
     const disposition = this.clearContext.resultDisposition(message, end);
     if (disposition === "held") {
       this.turnReport.reset();
+      if (this.connection.lodyClient) return this.emitLodyResultUsage(message);
       return;
     }
     if (disposition === "rejected") this.cancelledWork = true;
     this.lastEnd = this.clearContext.turnEnd(end);
+    const finishTurn = (): void | Promise<void> => {
+      if (this.connection.lodyClient) {
+        return this.emitLodyResultUsage(message).then(() => this.endTurn());
+      }
+      return this.endTurn();
+    };
     const local = this.turnLocalCommand;
     if (message.stop_reason === "refusal") {
       // The refused message shows nothing: its explanation answers.
@@ -1457,7 +1520,7 @@ export class V2Session implements RequestTarget {
           )
           .then(async ({ text, reconnected }) => {
             this.output.agentMessage(text, message.uuid);
-            await this.endTurn();
+            await finishTurn();
             // As on v1: a reconnect starts OAuth for each server that it
             // tried and that needs it, wherever the server is configured. A
             // cancelled turn starts none.
@@ -1468,7 +1531,103 @@ export class V2Session implements RequestTarget {
       }
       this.output.agentMessage(message.result, message.uuid);
     }
-    return this.endTurn();
+    return finishTurn();
+  }
+
+  private publishGoal(goal: GoalSnapshot | null): void {
+    this.lastPublishedGoal = goal;
+    if (!this.connection.lodyClient) return;
+    this.send({
+      sessionUpdate: "session_info_update",
+      _meta: { lody: { goal } },
+    });
+  }
+
+  private publishGoalFromPrompt(prompt: readonly v2.ContentBlock[], commandUuid: string): void {
+    const text = prompt
+      .filter((block): block is Extract<v2.ContentBlock, { type: "text" }> => block.type === "text")
+      .map((block) => block.text)
+      .join("");
+    const goalUpdate = goalUpdateFromPrompt(text);
+    if (goalUpdate !== undefined) {
+      this.pendingGoalUpdate = {
+        commandUuid,
+        expected: goalUpdate,
+        previous: this.lastPublishedGoal,
+        started: true,
+      };
+      this.publishGoal(goalUpdate);
+    }
+  }
+
+  private publishRuntimeGoal(goal: GoalSnapshot | null): void {
+    const pending = this.pendingGoalUpdate;
+    if (pending) {
+      const matchesPending =
+        pending.expected === null
+          ? goal === null
+          : goal !== null && goal.objective === pending.expected.objective;
+      if (!matchesPending) return;
+      this.pendingGoalUpdate = undefined;
+    }
+    this.publishGoal(goal);
+  }
+
+  private async emitLodyResultUsage(message: SDKResultMessage): Promise<void> {
+    if (this.pendingUsageBaseline) {
+      const baseline = await this.pendingUsageBaseline;
+      this.pendingUsageBaseline = undefined;
+      const seeded = usageBaselineSessionState(baseline);
+      this.usageQueryReading = seeded.usageQueryReading;
+      this.usageReadingUnknown = seeded.usageReadingUnknown === true;
+      this.unknownUsageCostModels = seeded.unknownUsageCostModels;
+    }
+    const queryUsage: Record<string, ModelUsage> = {};
+    for (const [model, usage] of Object.entries(message.modelUsage ?? {})) {
+      queryUsage[model] = toAccountingModelUsage(usage);
+      if (usage.costBasis === "unknown") {
+        (this.unknownUsageCostModels ??= new Set()).add(model);
+      }
+      if (this.unknownUsageCostModels?.has(model)) delete queryUsage[model].costUSD;
+    }
+    const anchorOnly = this.usageReadingUnknown;
+    const increment = anchorOnly
+      ? undefined
+      : resultUsageIncrement(queryUsage, this.usageQueryReading);
+    if (!isZeroUsageReading(queryUsage)) {
+      this.usageQueryReading = queryUsage;
+      this.usageReadingUnknown = false;
+    }
+    if (increment) {
+      await this.connection.notifyExt(LODY_EXTENSION_METHODS.sessionUsageUpdate as `_${string}`, {
+        sessionId: this.sessionId,
+        usage: {
+          inputTokens: message.usage.input_tokens,
+          outputTokens: message.usage.output_tokens,
+          cacheCreationInputTokens: message.usage.cache_creation_input_tokens,
+          cacheReadInputTokens: message.usage.cache_read_input_tokens,
+        },
+        modelUsage: increment.modelUsage,
+        delta: increment,
+        _meta: { lody: { usageScopeId: message.uuid } },
+      });
+    }
+    void this.emitLodyRateLimits();
+  }
+
+  private async emitLodyRateLimits(): Promise<void> {
+    if (this.closed) return;
+    try {
+      const limits = await getUsage();
+      if (limits && !this.closed) {
+        await this.connection.notifyExt(
+          LODY_EXTENSION_METHODS.rateLimitsUpdate as `_${string}`,
+          limits as unknown as Record<string, unknown>,
+        );
+      }
+    } catch (error) {
+      this.connection.logger.error(`Session ${this.sessionId}: failed to read rate limits:`, error);
+    }
   }
 
   /**

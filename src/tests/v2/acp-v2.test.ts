@@ -1,4 +1,8 @@
-import { LODY_EXTENSION_METHODS } from "acp-extension-core";
+import {
+  LODY_EXTENSION_METHODS,
+  type RateLimitsGetResponse,
+  type SessionUsageUpdate,
+} from "acp-extension-core";
 /**
  * The experimental draft ACP v2 surface, driven through the protocol router
  * with the SDK's own v1 and v2 client apps. Raw v2 notifications are checked
@@ -56,10 +60,18 @@ import packageJson from "../../../package.json" with { type: "json" };
 
 const execFileSpy = vi.hoisted(() => vi.fn());
 const pluginRunner = vi.hoisted(() => ({ run: vi.fn() }));
+const usageApi = vi.hoisted(() => ({
+  getUsage: vi.fn<() => Promise<RateLimitsGetResponse | null>>(async () => null),
+}));
 
 vi.mock("../../plugin-command.js", async () => ({
   ...(await vi.importActual<typeof import("../../plugin-command.js")>("../../plugin-command.js")),
   runPluginCommand: pluginRunner.run,
+}));
+
+vi.mock("../../usage.js", async () => ({
+  ...(await vi.importActual<typeof import("../../usage.js")>("../../usage.js")),
+  getUsage: () => usageApi.getUsage(),
 }));
 
 vi.mock("node:child_process", async () => {
@@ -231,6 +243,8 @@ beforeEach(async () => {
   cwd = await mkdtemp(path.join(tempDir, "project-"));
   vi.stubEnv("CLAUDE_CONFIG_DIR", path.join(tempDir, "claude"));
   Object.assign(sdk, sdkDefaults, { queryOptions: [], flagSettings: [] });
+  usageApi.getUsage.mockReset();
+  usageApi.getUsage.mockResolvedValue(null);
 });
 
 afterEach(async () => {
@@ -13821,5 +13835,431 @@ describe("ACP v2 /plugin", () => {
       expect(pluginRunner.run).not.toHaveBeenCalled();
       expect(response.availableCommands?.map((command) => command.name)).not.toContain("plugin");
     });
+  });
+});
+
+describe("Lody v2 extensions", () => {
+  const LODY_CAPABILITIES: v2.ClientCapabilities = {
+    elicitation: { form: {} },
+    _meta: {
+      lody: {
+        elicitation: { version: 1, answerNotes: true },
+      },
+    },
+  };
+
+  it("advertises Lody v2 extension capabilities on initialize", async () => {
+    const response = await v2Client().app.connectWith(connectRouter(), (agent) =>
+      initializeV2(agent, LODY_CAPABILITIES),
+    );
+    expect(response.capabilities?._meta?.lody).toEqual({
+      sessionTitle: { version: 1 },
+      usage: { version: 1 },
+      rateLimits: { version: 1, query: true },
+      forkAtTurn: { version: 1 },
+      goal: { version: 1, actions: ["set", "clear"] },
+      sessionArchive: { version: 1, mode: "native" },
+    });
+  });
+
+  it("serves _lody/rate_limits/get with live snapshot or empty fallback", async () => {
+    const snapshot: RateLimitsGetResponse = {
+      rateLimits: [
+        {
+          limitId: "claude-default",
+          scope: { providerId: "claude" },
+          windows: [
+            {
+              usedPercent: 35,
+              windowDurationSeconds: 18_000,
+              resetsAtEpochSeconds: 1_800_000_000,
+            },
+          ],
+        },
+      ],
+      fetchedAtEpochSeconds: 1_799_990_000,
+    };
+    usageApi.getUsage.mockResolvedValueOnce(snapshot).mockResolvedValueOnce(null);
+
+    const results = await v2Client().app.connectWith(connectRouter(), async (agent) => {
+      await initializeV2(agent, LODY_CAPABILITIES);
+      const first = await agent.request(LODY_EXTENSION_METHODS.rateLimitsGet, {});
+      const second = await agent.request(LODY_EXTENSION_METHODS.rateLimitsGet, {});
+      return { first, second };
+    });
+
+    expect(results.first).toEqual(snapshot);
+    expect(results.second).toEqual({
+      rateLimits: [],
+      fetchedAtEpochSeconds: expect.any(Number),
+    });
+  });
+
+  it("emits incremental _lody/session/usage_update and _lody/rate_limits/update for Lody clients only", async () => {
+    const rateLimitSnapshot: RateLimitsGetResponse = {
+      rateLimits: [
+        {
+          limitId: "claude-default",
+          scope: { providerId: "claude" },
+          windows: [
+            {
+              usedPercent: 12,
+              windowDurationSeconds: 18_000,
+              resetsAtEpochSeconds: 1_800_000_000,
+            },
+          ],
+        },
+      ],
+      fetchedAtEpochSeconds: 1_800_000_000,
+    };
+    usageApi.getUsage.mockResolvedValue(rateLimitSnapshot);
+
+    scriptTurns(
+      async function* (options) {
+        yield assistantText(options, "First reply.");
+        yield result(options, {
+          modelUsage: {
+            "claude-sonnet-4-6": {
+              inputTokens: 100,
+              outputTokens: 40,
+              cacheReadInputTokens: 20,
+              cacheCreationInputTokens: 10,
+              costUSD: 0.01,
+            },
+          },
+        });
+        yield idleState(options);
+      },
+      async function* (options) {
+        yield assistantText(options, "Second reply.");
+        yield result(options, {
+          modelUsage: {
+            "claude-sonnet-4-6": {
+              inputTokens: 160,
+              outputTokens: 65,
+              cacheReadInputTokens: 50,
+              cacheCreationInputTokens: 10,
+              costUSD: 0.018,
+            },
+          },
+        });
+        yield idleState(options);
+      },
+    );
+
+    const usageUpdates: SessionUsageUpdate[] = [];
+    const rateLimitUpdates: RateLimitsGetResponse[] = [];
+    const client = v2Client();
+    const sessionId = await client.app
+      .onNotification(
+        LODY_EXTENSION_METHODS.sessionUsageUpdate,
+        (params) => params as SessionUsageUpdate,
+        ({ params }) => {
+          usageUpdates.push(params);
+        },
+      )
+      .onNotification(
+        LODY_EXTENSION_METHODS.rateLimitsUpdate,
+        (params) => params as RateLimitsGetResponse,
+        ({ params }) => {
+          rateLimitUpdates.push(params);
+        },
+      )
+      .connectWith(connectRouter(), async (agent) => {
+        await initializeV2(agent, LODY_CAPABILITIES);
+        const { sessionId } = await agent.request(v2.methods.agent.session.new, { cwd });
+        await agent.request(v2.methods.agent.session.prompt, {
+          sessionId,
+          prompt: text("turn 1"),
+        });
+        await vi.waitFor(() => expect(usageUpdates).toHaveLength(1));
+        await agent.request(v2.methods.agent.session.prompt, {
+          sessionId,
+          prompt: text("turn 2"),
+        });
+        await vi.waitFor(() => expect(usageUpdates).toHaveLength(2));
+        await vi.waitFor(() => expect(rateLimitUpdates.length).toBeGreaterThanOrEqual(2));
+        await client.authUpdate(1);
+        return sessionId;
+      });
+
+    expect(usageUpdates[0]).toMatchObject({
+      sessionId,
+      modelUsage: {
+        "claude-sonnet-4-6": {
+          inputTokens: 100,
+          outputTokens: 40,
+          cacheReadInputTokens: 20,
+          cacheCreationInputTokens: 10,
+          costUSD: 0.01,
+        },
+      },
+      delta: {
+        modelUsage: {
+          "claude-sonnet-4-6": {
+            inputTokens: 100,
+            outputTokens: 40,
+            cacheReadInputTokens: 20,
+            cacheCreationInputTokens: 10,
+            costUSD: 0.01,
+          },
+        },
+      },
+      _meta: { lody: { usageScopeId: expect.any(String) } },
+    });
+    // Turn 2 emits the turn delta (60 in, 25 out, 30 cacheRead), not cumulative totals.
+    expect(usageUpdates[1]).toMatchObject({
+      sessionId,
+      modelUsage: {
+        "claude-sonnet-4-6": {
+          inputTokens: 60,
+          outputTokens: 25,
+          cacheReadInputTokens: 30,
+          cacheCreationInputTokens: 0,
+        },
+      },
+      delta: {
+        modelUsage: {
+          "claude-sonnet-4-6": {
+            inputTokens: 60,
+            outputTokens: 25,
+            cacheReadInputTokens: 30,
+            cacheCreationInputTokens: 0,
+          },
+        },
+      },
+      _meta: { lody: { usageScopeId: expect.any(String) } },
+    });
+    expect(usageUpdates[1].delta?.modelUsage?.["claude-sonnet-4-6"]?.costUSD).toBeCloseTo(0.008, 6);
+    expect(rateLimitUpdates[0]).toEqual(rateLimitSnapshot);
+
+    // Non-Lody v2 clients receive neither unsolicited usage nor rate-limit notifications.
+    usageApi.getUsage.mockClear();
+    scriptTurns(async function* (options) {
+      yield assistantText(options, "Plain reply.");
+      yield result(options, {
+        modelUsage: {
+          "claude-sonnet-4-6": {
+            inputTokens: 50,
+            outputTokens: 20,
+            cacheReadInputTokens: 0,
+            cacheCreationInputTokens: 0,
+            costUSD: 0.005,
+          },
+        },
+      });
+      yield idleState(options);
+    });
+    const nonLodyUsage: unknown[] = [];
+    const nonLodyRateLimits: unknown[] = [];
+    const plainClient = v2Client();
+    await plainClient.app
+      .onNotification(
+        LODY_EXTENSION_METHODS.sessionUsageUpdate,
+        (params) => params,
+        ({ params }) => {
+          nonLodyUsage.push(params);
+        },
+      )
+      .onNotification(
+        LODY_EXTENSION_METHODS.rateLimitsUpdate,
+        (params) => params,
+        ({ params }) => {
+          nonLodyRateLimits.push(params);
+        },
+      )
+      .connectWith(connectRouter(), async (agent) => {
+        await initializeV2(agent);
+        const { sessionId: plainId } = await agent.request(v2.methods.agent.session.new, { cwd });
+        await agent.request(v2.methods.agent.session.prompt, {
+          sessionId: plainId,
+          prompt: text("hi"),
+        });
+        await vi.waitFor(() =>
+          expect(turnTrace(plainClient.sessionUpdates)).toContain("idle end_turn"),
+        );
+        await plainClient.authUpdate(1);
+      });
+
+    expect(nonLodyUsage).toEqual([]);
+    expect(nonLodyRateLimits).toEqual([]);
+    expect(usageApi.getUsage).not.toHaveBeenCalled();
+  });
+
+  it("supports _lody/session/goal set/clear, active_goal runtime updates, and rollback on failure", async () => {
+    const receivedPrompts: string[] = [];
+    sdk.run = async function* (prompts, options) {
+      let turn = 0;
+      for await (const prompt of prompts) {
+        turn++;
+        const textContent =
+          typeof prompt.message.content === "string"
+            ? prompt.message.content
+            : prompt.message.content.map((b) => (b.type === "text" ? b.text : "")).join("");
+        receivedPrompts.push(textContent);
+        yield {
+          type: "user",
+          message: prompt.message,
+          parent_tool_use_id: null,
+          uuid: prompt.uuid,
+          session_id: options.sessionId,
+          isReplay: true,
+        };
+        if (turn === 1) {
+          // Runtime confirms the set goal with canonical objective and metadata.
+          yield {
+            type: "active_goal",
+            value: {
+              condition: "Ship Claude v2",
+              iterations: 1,
+              last_reason: "Started",
+              set_at: 1_800_000_000_000,
+            },
+            uuid: randomUUID(),
+            session_id: options.sessionId,
+          };
+          yield result(options);
+        } else if (turn === 2) {
+          // Failed /goal update rolls back to the previous goal.
+          yield result(options, { subtype: "error_during_execution", is_error: true });
+        } else {
+          // Clear goal succeeds.
+          yield {
+            type: "active_goal",
+            value: null,
+            uuid: randomUUID(),
+            session_id: options.sessionId,
+          };
+          yield result(options);
+        }
+        yield idleState(options);
+      }
+    };
+
+    const client = v2Client();
+    await client.app.connectWith(connectRouter(), async (agent) => {
+      await initializeV2(agent, LODY_CAPABILITIES);
+      const { sessionId } = await agent.request(v2.methods.agent.session.new, { cwd });
+
+      await agent.request("_lody/session/goal", {
+        sessionId,
+        action: "set",
+        objective: "Ship Claude v2",
+      });
+      await vi.waitFor(() => expect(receivedPrompts).toHaveLength(1));
+
+      await agent.request(v2.methods.agent.session.prompt, {
+        sessionId,
+        prompt: text("/goal Broken goal"),
+      });
+      const expectedConfirmed = {
+        status: "active",
+        objective: "Ship Claude v2",
+        iterations: 1,
+        lastReason: "Started",
+        createdAtEpochSeconds: 1_800_000_000,
+      };
+      await vi.waitFor(() =>
+        expect(
+          client
+            .updates("session_info_update")
+            .map((u) => (u._meta?.lody as { goal?: unknown } | undefined)?.goal),
+        ).toEqual([
+          { status: "active", objective: "Ship Claude v2" },
+          expectedConfirmed,
+          { status: "active", objective: "Broken goal" },
+          expectedConfirmed,
+        ]),
+      );
+
+      await agent.request("_lody/session/goal", { sessionId, action: "clear" });
+      await vi.waitFor(() =>
+        expect(
+          client
+            .updates("session_info_update")
+            .map((u) => (u._meta?.lody as { goal?: unknown } | undefined)?.goal)
+            .at(-1),
+        ).toBeNull(),
+      );
+      await client.authUpdate(1);
+    });
+
+    expect(receivedPrompts).toEqual(["/goal Ship Claude v2", "/goal Broken goal", "/goal clear"]);
+  });
+
+  it("includes answerNotes schema field and returns annotations only when client advertises answerNotes", async () => {
+    const question = {
+      question: "Which target?",
+      header: "Target",
+      options: [
+        { label: "v2", description: "ACP v2" },
+        { label: "v1", description: "ACP v1" },
+      ],
+      multiSelect: false,
+    };
+    const runAsk = async (capabilities: v2.ClientCapabilities) => {
+      let toolAnswer: unknown;
+      scriptTurns(async function* (options) {
+        const input = { questions: [question] };
+        yield toolUseMessage(options, "toolu_note_q", "AskUserQuestion", input);
+        toolAnswer = await options.canUseTool!("AskUserQuestion", input, {
+          signal: new AbortController().signal,
+          suggestions: [],
+          toolUseID: "toolu_note_q",
+          requestId: randomUUID(),
+        } as Parameters<NonNullable<Options["canUseTool"]>>[2]);
+        yield result(options);
+        yield idleState(options);
+      });
+      const client = v2Client({
+        answerElicitation: () => ({
+          action: "accept",
+          content: {
+            question_0: "v2",
+            question_0_note: "Keep Lody extensions intact",
+          },
+        }),
+      });
+      await client.app.connectWith(connectRouter(), async (agent) => {
+        await initializeV2(agent, capabilities);
+        const { sessionId } = await agent.request(v2.methods.agent.session.new, { cwd });
+        await agent.request(v2.methods.agent.session.prompt, {
+          sessionId,
+          prompt: text("ask"),
+        });
+        await vi.waitFor(() => expect(turnTrace(client.sessionUpdates)).toContain("idle end_turn"));
+        await client.authUpdate(1);
+      });
+      return { elicitation: client.elicitations[0], toolAnswer };
+    };
+
+    const withNotes = await runAsk(LODY_CAPABILITIES);
+    expect(withNotes.elicitation).toMatchObject({
+      mode: "form",
+      requestedSchema: {
+        properties: {
+          question_0_note: {
+            type: "string",
+            _meta: { lody: { elicitation: { noteFor: "question_0" } } },
+          },
+        },
+      },
+    });
+    expect(withNotes.toolAnswer).toMatchObject({
+      behavior: "allow",
+      updatedInput: {
+        answers: { "Which target?": "v2" },
+        annotations: { "Which target?": { notes: "Keep Lody extensions intact" } },
+      },
+    });
+
+    const withoutNotes = await runAsk({ elicitation: { form: {} } });
+    expect(
+      (
+        withoutNotes.elicitation as {
+          requestedSchema?: { properties?: Record<string, unknown> };
+        }
+      )?.requestedSchema?.properties,
+    ).not.toHaveProperty("question_0_note");
   });
 });
